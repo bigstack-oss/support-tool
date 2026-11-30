@@ -18,6 +18,7 @@
 | `rancher-operation.sh --download` / `--upload` | 有網路的主機 / 離線 controller | 缺 image，要從外面帶進離線站點 | `--upload` 會（推進 registry） |
 | `rancher-operation.sh --verify` | 離線 controller | 建 cluster 前，確認清單上的 image 都已在 VIP registry | 不會 |
 | `rancher-operation.sh --connect` | CubeCOS controller | 要 SSH 進下游 cluster 的 VM（自動取金鑰、FIP、sshUser） | 不會（金鑰存到 `/tmp/rancher-keys-<uid>`） |
+| `rancher-node-ssh-with-kubeconfig.sh -f KUBECONFIG [-tls 0] [MACHINE] [-- CMD]` | 工作站（Mac / Linux），只需 kubectl | 沒有 controller 權限，只有 Rancher 下載的 cluster kubeconfig，要 SSH 進下游 VM；連 Rancher 給的 IP，FIP 用 `SSH_IP=` | 不會（金鑰放暫存目錄，結束即刪） |
 | `k8s-status.sh` | 下游 VM 內（sudo） | VM 已開機，想知道 RKE2 卡在哪 | 只有 `--retry`、`--retry-hard` 會 |
 
 不寫死 IP：`rancher-operation.sh` 從 `/etc/settings.txt` 讀（`cubesys.control.addrs`、`cubesys.control.vip`），`rancher-upgrade.sh`、`rke2-generator.sh` 用 `cubectl node list -r control`。每台 controller 有自己的 registry（`:5080`，HTTP，互不同步），所以上傳一律推到每一台。
