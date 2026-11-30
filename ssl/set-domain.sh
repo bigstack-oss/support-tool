@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
-# set-domain.sh - move the user-facing name of a CubeCOS 3.1.x HA cluster from the VIP
-# to a public FQDN: TLS on every user port, SAML on every SP, and matching Keycloak clients.
+# set-domain.sh - move the user-facing name of a CubeCOS 3.1 / 3.2 cluster (HA, or a single
+# node) from the VIP to a public FQDN: TLS on every user port, SAML on every SP, and matching
+# Keycloak clients. On a single node (cubesys.ha = false) the node's address stands in for the VIP.
 #
 # Run as root on any control node. Needs root ssh to the other control nodes (as the
-# platform already has) and fix-ceph-sso-fqdn.sh in the same directory as this script.
+# platform already has). Ceph dashboard users for SSO: ceph-sso-users.sh.
 set -Eeuo pipefail
 export LC_ALL=C
 
@@ -15,7 +16,8 @@ Usage:
   set-domain.sh DOMAIN -c CERT_DIR --verify    # domain check only (e.g. after an SSL renewal)
   set-domain.sh --rollback BACKUP_DIR [-y]
 
-  DOMAIN        Public name, already resolving to the VIP on every control node.
+  DOMAIN        Public name, already resolving to the VIP (single node: its address) on
+                every control node.
   -c CERT_DIR   Directory holding the RSA certificate for DOMAIN, its chain and its key,
                 in any layout (fullchain.pem + privkey.pem, DOMAIN.pem + DOMAIN.key, one
                 combined file, ...). Other domains' files in the same directory are ignored.
@@ -24,9 +26,10 @@ Usage:
   --check       Default. Preflight only: validate everything and print the plan. Changes nothing.
   --apply       Make the changes (after the same preflight).
   --verify      Read-only domain check, the same one --apply ends with: through DNS on
-                443 5443 9999 6080 7443 8005 10443, the served chain must equal server.cert
+                443 5443 9999 6080 7443 8005 (single node: 8003) 10443, the served chain must equal server.cert
                 built from CERT_DIR, verify against the system CA bundle for DOMAIN, and
-                answer HTTP; plus every SAML entityID, Skyline SSO, Rancher, Ceph.
+                answer HTTP; plus every SAML entityID, Skyline SSO, Rancher, Ceph, and that
+                Ceph SSO, cube-cos-api and their Keycloak clients all use this certificate.
   -y            With --apply / --rollback: do not ask for confirmation.
   --fqdn-only   Keycloak: for clusters whose SAML clients were already renamed to DOMAIN by
                 hand -- keep those clients, only update their certificate; never create,
@@ -35,10 +38,16 @@ Usage:
 
 With --apply it runs the preflight, shows the plan, asks you to type YES, then:
   1. backs up every file / object it touches   -> /root/set-domain-backup/DOMAIN-TIME/
+  1b. Rancher agent-tls-mode strict -> system-store, only when server-url is already DOMAIN and
+     cacerts does not sign the new certificate (agents would reject it); kept on rollback
   2. Keycloak: adds FQDN copies of the 4 SAML clients (api, ceph, keystone, rancher);
-     the platform's IP clients are left alone
+     the platform's IP clients are left alone.
+     Keycloak 26 (3.2): the platform pins KC_HOSTNAME to the VIP, so the master realm
+     frontendUrl is set to https://DOMAIN:10443/auth (kept in Keycloak's DB across boots);
+     the IdP then answers as the FQDN on the IP too
   3. Keystone: adds the FQDN issuer to the cube_idp remote IDs
-  4. k3s: TLS secret + host ingresses for DOMAIN on 10443 (Keycloak, Rancher), by SNI;
+  4. k3s: TLS secret + host ingresses for DOMAIN on 10443 (Keycloak, Rancher), by SNI,
+     plus a redirect of /auth/admin/ to the Keycloak console on DOMAIN;
      IP access keeps the old default certificate, so downstream agents are untouched
   5. every control node, one at a time: /var/www/certs, nova's copy, IdP metadata,
      mellon SP metadata, 5443 (httpd) + 9999 (nginx) pinned to the full-chain server.cert,
@@ -47,19 +56,17 @@ With --apply it runs the preflight, shows the plan, asks you to type YES, then:
      Grafana root URL; then reloads/restarts those services and checks them
      (nova-compute only where it runs: pure control nodes have none)
   5b. every compute node (cubectl node list): nova.d/90-fqdn.conf noVNC URL, restart nova-compute
-  6. Ceph: dashboard + restful (8005) certificates incl. per-mgr overrides, Grafana URL, SSO via fix-ceph-sso-fqdn.sh
+  6. Ceph: dashboard + restful (8005) certificates incl. per-mgr overrides, Grafana URL, SAML SSO (SP = leaf of server.cert, set up on the active mgr host)
   7. Rancher: keycloak authconfig (rancherApiHost + IdP metadata), rolling restart
   8. domain check (as --verify): chain, trust and HTTP via DNS on every port, every SAML entityID
 
-Not changed: Rancher server-url / cacerts (downstream agents and CMP use the IP),
+Not changed: Rancher server-url / cacerts,
 OpenStack endpoint catalog, haproxy-ha, internal service URLs.
 
 Exit: 0 = done / ready; 1 = stopped or error; 2 = --check found problems / --verify found warnings.
 EOF
 }
 
-SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-CEPH_SSO=$SCRIPT_DIR/fix-ceph-sso-fqdn.sh
 CA_BUNDLE=${CA_BUNDLE:-/etc/pki/tls/certs/ca-bundle.crt}
 KC_PASS_FILE=/etc/cube/cos/terraform/values/keycloak-admin-password.tfvars
 TF_STATE=/var/lib/terraform/terraform.tfstate
@@ -91,7 +98,9 @@ NODE_FILES=(
 COMPUTE_FILES=(/etc/nova/nova.d/90-fqdn.conf)
 COMPUTES=()
 
-PROBLEMS=0 WARNS=0 YES=0 MODE=check STEP="" FQDN_ONLY=0
+PROBLEMS=0 WARNS=0 YES=0 MODE=check STEP="" FQDN_ONLY=0 AGENT_TLS_FIX=0
+KC_ING=""    # the platform's Keycloak ingress: keycloak (3.1) or keycloak-keycloakx (3.2)
+FRONTEND=""  # set by preflight when apply must pin the master realm frontendUrl (Keycloak 26)
 ok()   { echo "✅ $*"; }
 warn() { echo "⚠️ $*"; WARNS=$((WARNS + 1)); }
 bad()  { echo "❌ $*"; PROBLEMS=$((PROBLEMS + 1)); }
@@ -248,6 +257,21 @@ tf_client_uuid() {  # tf_client_uuid SUFFIX -> UUID of the client terraform crea
     jq -r --arg c "https://$VIP:$1" '.resources[]? | select(.type == "keycloak_saml_client")
         | .instances[]?.attributes | select(.client_id == $c) | .id' "$TF_STATE" | head -1
 }
+kc_ingress() {  # the platform's host-less Keycloak ingress (not ours, not a hand-made FQDN one)
+    kubectl -n keycloak get ingress -o json | jq -r '[.items[]
+        | select(.metadata.labels["app.kubernetes.io/managed-by"] != "set-domain.sh")
+        | select(all(.spec.rules[]?; (.host // "") == "")) | .metadata.name]
+        | if length == 1 then .[0] else empty end'
+}
+kc_hostname() {  # KC_HOSTNAME the platform pins on Keycloak 26 (3.2); empty on 3.1 (Keycloak 22)
+    kubectl -n keycloak get sts -o json | jq -r '[.items[].spec.template.spec.containers[].env[]?
+        | select(.name == "KC_HOSTNAME") | .value][0] // empty'
+}
+kc_descriptor() {  # kc_descriptor [curl args]: IdP descriptor -> $WORK/idp-metadata.xml, prints its entityID
+    curl -s --fail --max-time 20 --cacert "$KC_CA" "$@" -o "$WORK/idp-metadata.xml" \
+        "$KC/realms/master/protocol/saml/descriptor" || return 1
+    grep -o 'entityID="[^"]*"' "$WORK/idp-metadata.xml" | head -1 | cut -d'"' -f2
+}
 
 # ------------------------------------------------------------------ preflight
 node_check() {
@@ -271,7 +295,7 @@ EOS
 }
 
 preflight() {
-    local n out ip suf rep eid cur
+    local n out ip suf rep eid cur pin
     say "1. Cluster and nodes"
     echo "VIP: $VIP   control nodes: ${NODES[*]}   this node: $SELF"
     for n in "${NODES[@]}"; do
@@ -304,6 +328,8 @@ preflight() {
 
     say "3. Keycloak"
     kc_init
+    # a stale tfvars password would otherwise show up below as every client "not found"
+    kc GET "" >/dev/null 2>&1 || bad "Keycloak admin login failed with the password in $KC_PASS_FILE (stale? terraform apply fails with it too)"
     for suf in "${KC_CLIENTS[@]}"; do
         rep=$(kc_find "https://$VIP:$suf") || rep=""
         cur=$(kc_find "https://$DOMAIN:$suf") || cur=""
@@ -317,16 +343,24 @@ preflight() {
         elif [[ $(jq -r .id <<<"$cur") == "$(tf_client_uuid "$suf")" ]]; then
             warn "https://$VIP:$suf was renamed by hand to https://$DOMAIN:$suf (terraform's object): apply renames it back and adds the FQDN client as a separate copy (or use --fqdn-only to keep it)"
         else
-            warn "https://$VIP:$suf is missing; https://$DOMAIN:$suf is not terraform's object: apply recreates the IP client as a copy (terraform state still names the old UUID $(tf_client_uuid "$suf"))"
+            warn "https://$VIP:$suf is missing; https://$DOMAIN:$suf is not terraform's object: apply recreates the IP client as a copy (terraform state: $(tf_client_uuid "$suf" | grep . || echo "no client $VIP:$suf")); use --fqdn-only to keep the FQDN client and add nothing"
         fi
     done
     eid=https://$DOMAIN:10443/auth/realms/master
     # TLS verified against the pinned VIP cert; Host header makes Keycloak issue the FQDN entityID.
     # This descriptor carries the IdP signing cert every SP will trust, so never fetch it with -k.
-    if curl -s --fail --max-time 20 --cacert "$KC_CA" -H "Host: $DOMAIN:10443" -o "$WORK/idp-metadata.xml" \
-        "$KC/realms/master/protocol/saml/descriptor"; then
-        cur=$(grep -o 'entityID="[^"]*"' "$WORK/idp-metadata.xml" | head -1 | cut -d'"' -f2) || cur=""
-        if [[ $cur == "$eid" ]]; then ok "IdP descriptor entityID $cur"; else bad "IdP descriptor entityID '$cur', expected $eid"; fi
+    if cur=$(kc_descriptor -H "Host: $DOMAIN:10443"); then
+        if [[ $cur == "$eid" ]]; then
+            ok "IdP descriptor entityID $cur"
+        elif pin=$(kc_hostname) && [[ -n $pin ]]; then
+            # Keycloak 26: the Host header no longer moves the entityID, and a KC_HOSTNAME edit is
+            # undone on boot (cluster_start re-runs updateKeycloak). A realm frontendUrl wins and lives in the DB.
+            FRONTEND=https://$DOMAIN:10443/auth
+            cur=$(kc GET "" | jq -r '.attributes.frontendUrl // empty') || cur=""
+            warn "Keycloak pins its URL to $pin (KC_HOSTNAME): apply sets the master realm frontendUrl to $FRONTEND${cur:+ (now $cur)}, so the IdP answers as $eid on the IP too"
+        else
+            bad "IdP descriptor entityID '$cur', expected $eid"
+        fi
     else
         bad "cannot fetch the Keycloak descriptor for $DOMAIN"
     fi
@@ -340,22 +374,38 @@ preflight() {
     [[ $cur == HEALTH_OK* ]] && ok "ceph $cur" || warn "ceph: $cur"
     cur=$(ceph mgr stat -f json 2>/dev/null | jq -r .active_name) || cur=""
     if node_ip "$cur" >/dev/null; then ok "active mgr $cur ($(node_ip "$cur"))"; else bad "active mgr '$cur' is not a control node"; fi
-    [[ -r $CEPH_SSO ]] && ok "found $CEPH_SSO" || bad "missing $CEPH_SSO (copy it next to this script)"
     cur=$(ceph_local_keys | tr '\n' ' ') || cur=""
     [[ -z $cur ]] || echo "  per-mgr cert overrides (apply overwrites them too): $cur"
 
     say "6. Rancher / k3s"
     cur=$(kubectl get authconfigs.management.cattle.io keycloak -o jsonpath='{.enabled} {.rancherApiHost}' 2>/dev/null) || cur=""
     [[ $cur == true* ]] && ok "keycloak authconfig: $cur" || bad "keycloak authconfig not enabled: '$cur'"
-    for cur in cattle-system/rancher keycloak/keycloak; do
-        kubectl -n "${cur%/*}" get ingress "${cur#*/}" >/dev/null 2>&1 && ok "ingress $cur" || bad "ingress $cur not found"
-    done
+    kubectl -n cattle-system get ingress rancher >/dev/null 2>&1 && ok "ingress cattle-system/rancher" \
+        || bad "ingress cattle-system/rancher not found"
+    KC_ING=$(kc_ingress) || KC_ING=""
+    if [[ -n $KC_ING ]]; then ok "ingress keycloak/$KC_ING"
+    else bad "no single host-less Keycloak ingress in namespace keycloak: $(kubectl -n keycloak get ingress -o name 2>&1 | tr '\n' ' ')"; fi
     # hand-made FQDN setups already have ingresses for DOMAIN; ours would duplicate the host rules
     cur=$(kubectl get ingress -A -o json 2>/dev/null | jq -r --arg h "$DOMAIN" '.items[]
         | select(.metadata.labels["app.kubernetes.io/managed-by"] != "set-domain.sh")
         | select(any(.spec.rules[]?; .host == $h)) | "\(.metadata.namespace)/\(.metadata.name)"' | tr '\n' ' ') || cur=""
-    [[ -z $cur ]] || warn "ingresses not made by this script already use host $DOMAIN: $cur-- apply adds rancher-fqdn/keycloak-fqdn for the same host; delete those old ones afterwards (back them up with kubectl get -o yaml)"
-    echo "server-url (unchanged): $(kubectl get settings.management.cattle.io server-url -o jsonpath='{.value}' 2>/dev/null || true)"
+    [[ -z $cur ]] || warn "ingresses not made by this script already use host $DOMAIN: $cur-- apply adds rancher-fqdn/${KC_ING:-keycloak}-fqdn for the same host; delete those old ones afterwards (back them up with kubectl get -o yaml)"
+    cur=$(kubectl get settings.management.cattle.io server-url -o jsonpath='{.value}' 2>/dev/null) || cur=""
+    echo "server-url (unchanged): $cur"
+    # Agents connect to server-url and verify it against Rancher's cacerts (agent-tls-mode strict).
+    # If server-url is already DOMAIN, apply puts the new certificate in front of them.
+    if [[ $cur == "https://$DOMAIN:"* || $cur == "https://$DOMAIN" ]]; then
+        kubectl get settings.management.cattle.io cacerts -o jsonpath='{.value}' > "$WORK/rancher-ca.pem" 2>/dev/null || true
+        pin=$(kubectl get settings.management.cattle.io agent-tls-mode -o jsonpath='{.value}{"/"}{.default}' 2>/dev/null) || pin="?"
+        # value wins over default; system-store agents also trust the OS CAs, so only strict breaks
+        if [[ ${pin%%/*} == strict || ( -z ${pin%%/*} && ${pin#*/} == strict ) ]] \
+            && [[ -s $WORK/rancher-ca.pem ]] && ! openssl verify -CAfile "$WORK/rancher-ca.pem" -untrusted "$WORK/server.cert" "$WORK/leaf.pem" >/dev/null 2>&1; then
+            AGENT_TLS_FIX=1
+            warn "agent-tls-mode is strict (value/default $pin): downstream agents reach Rancher via $DOMAIN and trust only cacerts, which does not sign the new certificate (they would fail with 'x509: certificate signed by unknown authority'). Safe to ignore: --apply sets agent-tls-mode=system-store automatically, before the certificate changes."
+        else
+            ok "agent-tls-mode (value/default $pin): downstream agents will accept the new certificate"
+        fi
+    fi
     kubectl get clusters.management.cattle.io -o custom-columns='CLUSTER:.spec.displayName,READY:.status.conditions[?(@.type=="Ready")].status' 2>/dev/null || true
 }
 
@@ -363,10 +413,14 @@ plan() {
     say "Plan for $DOMAIN"
     local kcplan="add clients https://$DOMAIN:{443,7443,5443,10443}/... (copies of the VIP clients; api+ceph get the new cert)"
     (( ! FQDN_ONLY )) || kcplan="--fqdn-only: keep the https://$DOMAIN:... clients, api+ceph get the new cert; IP clients untouched"
+    [[ -z $FRONTEND ]] || kcplan+=$'\n'"           master realm frontendUrl = $FRONTEND (Keycloak 26: overrides the pinned KC_HOSTNAME)"
+    local tls=""
+    (( ! AGENT_TLS_FIX )) || tls=$'\n'"           agent-tls-mode strict -> system-store (first, before any certificate change)"
     cat <<EOF
 Keycloak   $kcplan
 Keystone   $IDP remote_ids += https://$DOMAIN:10443/auth/realms/master
-k3s        secret $SECRET + ingresses rancher-fqdn / keycloak-fqdn (host $DOMAIN, 10443)
+k3s        secret $SECRET + ingresses rancher-fqdn / $KC_ING-fqdn (host $DOMAIN, 10443)
+           + $KC_ING-fqdn-admin: /auth/admin/ -> 302 https://$DOMAIN:10443/auth/admin/master/console/
 Nodes      ${NODES[*]} (this node last), per node:
              /var/www/certs/server.{cert,key,pem}, /var/lib/nova/certs/server.pem
              /etc/keycloak/saml-metadata.xml       <- descriptor with issuer https://$DOMAIN:10443/auth/realms/master
@@ -383,7 +437,7 @@ Nodes      ${NODES[*]} (this node last), per node:
              reload haproxy nginx httpd; restart skyline-apiserver nova-novncproxy grafana-server cube-cos-api (+ nova-compute, openstack-keystone where running)
 Computes   ${COMPUTES[*]:-none}: nova.d/90-fqdn.conf novncproxy_base_url = https://$DOMAIN:6080/vnc_auto.html; restart nova-compute
 Ceph       dashboard + restful cert (global + any per-mgr override, 8005), GRAFANA_API_URL https://$DOMAIN/grafana, SSO base https://$DOMAIN:7443
-Rancher    authconfig keycloak: rancherApiHost https://$DOMAIN:10443 + new IdP metadata; rolling restart
+Rancher    authconfig keycloak: rancherApiHost https://$DOMAIN:10443 + new IdP metadata; rolling restart${tls}
 Backup     $BK
 EOF
 }
@@ -417,6 +471,7 @@ step_backup() {
             kc_find "$rep" > "$BK/keycloak/$(tr -c 'A-Za-z0-9' _ <<<"$rep").json"
         done
     done
+    kc GET "" | jq '{attributes}' > "$BK/keycloak/realm-master.json"
     os identity provider show "$IDP" -f json | jq -r '.remote_ids | if type=="array" then .[] else split(", ")[] end' \
         > "$BK/keystone-remote-ids"
     ceph_local_keys > "$BK/ceph/localized"
@@ -428,6 +483,18 @@ step_backup() {
     kubectl get authconfigs.management.cattle.io keycloak -o json > "$BK/k8s/authconfig-keycloak.json"
     chmod -R go-rwx "$BK"
     ok "Keycloak clients, keystone remote IDs, ceph keys/SSO, Rancher authconfig saved (contains private keys: mode 600)."
+}
+
+# Runs before any certificate changes, while DOMAIN still serves the old one, so Rancher can roll
+# the connected agents to the new mode. Rollback keeps it: going back to strict would cut off the
+# agents again whenever DOMAIN serves a public certificate.
+step_agent_tls() {
+    (( AGENT_TLS_FIX )) || return 0
+    say "Rancher agent-tls-mode"
+    kubectl patch settings.management.cattle.io agent-tls-mode --type merge -p '{"value":"system-store"}' >/dev/null
+    [[ $(kubectl get settings.management.cattle.io agent-tls-mode -o jsonpath='{.value}') == system-store ]] \
+        || die "agent-tls-mode did not change to system-store"
+    ok "agent-tls-mode = system-store (downstream agents trust the OS CA store, so the public certificate is accepted)"
 }
 
 # ------------------------------------------------------------------ apply steps
@@ -505,6 +572,24 @@ step_keycloak() {
     done
 }
 
+step_frontend() {
+    local eid=https://$DOMAIN:10443/auth/realms/master cur=""
+    [[ -n $FRONTEND ]] || return 0
+    say "Keycloak frontend URL"
+    mark frontend
+    # a realm PUT's attributes map is authoritative: send every attribute, or Keycloak drops the rest
+    kc GET "" | jq --arg u "$FRONTEND" '{attributes: (.attributes + {frontendUrl: $u})}' > "$WORK/realm.json"
+    kc PUT "" --data-binary @"$WORK/realm.json" >/dev/null
+    # HA: other Keycloak pods pick the realm change up through the cache invalidation; give them a minute
+    for _ in $(seq 1 12); do
+        cur=$(kc_descriptor) || cur=""
+        [[ $cur == "$eid" ]] && break
+        sleep 5
+    done
+    [[ $cur == "$eid" ]] || die "IdP descriptor entityID is '${cur:-none}' after setting frontendUrl, expected $eid"
+    ok "master realm frontendUrl $FRONTEND; IdP descriptor entityID $cur"
+}
+
 step_keystone() {
     local eid=https://$DOMAIN:10443/auth/realms/master r args=()
     say "Keystone identity provider"
@@ -523,7 +608,7 @@ step_k8s() {
         kubectl -n "$ns" create secret tls "$SECRET" --cert="$WORK/server.cert" --key="$WORK/server.key" \
             --dry-run=client -o yaml | kubectl apply -f - >/dev/null
     done
-    for ing in cattle-system/rancher keycloak/keycloak; do
+    for ing in cattle-system/rancher "keycloak/$KC_ING"; do
         kubectl -n "${ing%/*}" get ingress "${ing#*/}" -o json | jq --arg h "$DOMAIN" --arg s "$SECRET" '{
             apiVersion, kind,
             metadata: {name: (.metadata.name + "-fqdn"), namespace: .metadata.namespace,
@@ -534,6 +619,19 @@ step_k8s() {
             | kubectl apply -f - >/dev/null
         ok "ingress ${ing}-fqdn"
     done
+    # Keycloak 26 builds the /auth/admin/ redirect from the pinned KC_HOSTNAME (the VIP), not from the
+    # realm frontendUrl; the console page itself follows frontendUrl, so send that redirect straight to it
+    kubectl -n keycloak get ingress "$KC_ING" -o json | jq --arg h "$DOMAIN" --arg s "$SECRET" \
+        --arg to "https://$DOMAIN:10443/auth/admin/master/console/" '{
+        apiVersion, kind,
+        metadata: {name: (.metadata.name + "-fqdn-admin"), namespace: .metadata.namespace,
+                   labels: {"app.kubernetes.io/managed-by": "set-domain.sh"},
+                   annotations: {"nginx.ingress.kubernetes.io/temporal-redirect": $to}},
+        spec: {ingressClassName: .spec.ingressClassName, tls: [{hosts: [$h], secretName: $s}],
+               rules: [{host: $h, http: {paths: [("/auth/admin", "/auth/admin/") as $p
+                   | {path: $p, pathType: "Exact", backend: .spec.rules[0].http.paths[0].backend}]}}]}}' \
+        | kubectl apply -f - >/dev/null
+    ok "ingress keycloak/${KC_ING}-fqdn-admin (/auth/admin/ -> console on $DOMAIN)"
 }
 
 node_apply() {
@@ -612,17 +710,28 @@ EOS
 node_restart() {
     cat <<'EOS'
 set -uo pipefail
+N=$1
 r="skyline-apiserver openstack-nova-novncproxy grafana-server cube-cos-api"
 # pure control nodes run no nova-compute; restart it only where it runs
 systemctl is-active -q openstack-nova-compute && r="$r openstack-nova-compute"
-# 3.2+: keystone is gunicorn (openstack-keystone) behind an httpd proxy and reads keystone.conf.d
-# only at start; an httpd reload no longer restarts it (3.1 ran it inside httpd via mod_wsgi)
-systemctl is-active -q openstack-keystone && r="$r openstack-keystone"
 systemctl reload haproxy nginx httpd
+# 3.2+: keystone is gunicorn (openstack-keystone) behind an httpd proxy and reads keystone.conf.d
+# only at start; an httpd reload no longer restarts it (3.1 ran it inside httpd via mod_wsgi).
+# Restart it first and wait: on a single node nothing else answers 5000 meanwhile, and
+# cube-cos-api exits on the 503 ("failed to init openstack helper") and gets counted as failed.
+k=""
+if systemctl is-active -q openstack-keystone; then
+    k=openstack-keystone
+    systemctl restart $k
+    for _ in $(seq 1 30); do
+        [ "$(curl -s -o /dev/null -w '%{http_code}' --max-time 3 "http://$N:5000/v3")" = 200 ] && break
+        sleep 2
+    done
+fi
 systemctl restart $r
 sleep 30
 rc=0
-for u in haproxy nginx httpd $r; do systemctl is-active -q "$u" || { echo "FAILED: $u is not active on $(hostname -s)"; rc=1; }; done
+for u in haproxy nginx httpd $k $r; do systemctl is-active -q "$u" || { echo "FAILED: $u is not active on $(hostname -s)"; rc=1; }; done
 if [ "$(systemctl show -p NRestarts --value cube-cos-api)" != 0 ]; then
     echo "FAILED: cube-cos-api is restarting on $(hostname -s):"
     grep -iE 'error|fail' /var/log/cube-cos-api/cube-cos-api.log | tail -5
@@ -646,7 +755,7 @@ step_nodes() {
         done
         node_apply | on "$n" "$DOMAIN" "$STAGE"
         ok "files written"
-        node_restart | on "$n" || die "services on $n did not come back (see above)"
+        node_restart | on "$n" "$n" || die "services on $n did not come back (see above)"
         for p in 443 5443 9999 6080; do
             fp=$(tls_fp "$n" "$p")
             [[ $fp == "$want" ]] || die "node $n port $p serves ${fp:-nothing}, not the new certificate"
@@ -710,8 +819,48 @@ step_ceph() {
     ceph dashboard set-grafana-api-url "https://$DOMAIN/grafana"
     ceph_reload
     mgr=$(ceph mgr stat -f json | jq -r .active_name)
-    echo "SSO via $(basename "$CEPH_SSO") on the active mgr host $mgr"
-    on "$(node_ip "$mgr")" --fqdn "$DOMAIN" --apply < "$CEPH_SSO" || die "Ceph SSO apply failed (see above)"
+    echo "SAML SSO on the active mgr host $mgr"
+    ceph_sso | on "$(node_ip "$mgr")" "$DOMAIN" || die "Ceph SSO setup failed (see above)"
+}
+# `sso setup saml2` takes file paths that the active mgr opens on its own host, so this runs there.
+# Inputs are what step_nodes wrote on every node: server.cert/.key and the FQDN IdP descriptor.
+ceph_sso() {
+    cat <<'EOS'
+set -Eeuo pipefail
+D=$1 md=/etc/keycloak/saml-metadata.xml
+idp=$(grep -o 'entityID="[^"]*"' "$md" | head -1 | cut -d'"' -f2)
+[ -n "$idp" ] || { echo "no entityID in $md"; exit 1; }
+# SP cert = leaf only (server.cert also carries the chain); in /run so the mgr can read it
+t=$(mktemp -d /run/ceph-sso.XXXXXX); trap 'rm -rf "$t"' EXIT
+chmod 755 "$t"
+openssl x509 -in /var/www/certs/server.cert -out "$t/leaf.pem"; chmod 644 "$t/leaf.pem"
+# the output echoes the private key: never print it raw
+if ! out=$(timeout 60 ceph dashboard sso setup saml2 "https://$D:7443" "$md" username "$idp" \
+        "$t/leaf.pem" /var/www/certs/server.key 2>&1); then
+    echo "sso setup failed: $(sed -E 's/[A-Za-z0-9+\/=]{40,}/<redacted>/g' <<<"$out" | cut -c1-300)"; exit 1
+fi
+# Ceph filters the descriptor by the entityID; a mismatch silently saves settings without "idp"
+saved=$(timeout 30 ceph dashboard sso show saml2)
+grep -q "\"idp\": {\"entityId\": \"$idp\"" <<<"$saved" \
+    || { echo "saved Ceph SSO settings have no idp section for $idp; not enabling"; exit 1; }
+timeout 30 ceph dashboard sso enable saml2 >/dev/null
+echo "✅ Ceph SSO: SP https://$D:7443/ceph/auth/saml2/metadata, IdP $idp, signs with $(openssl x509 -in "$t/leaf.pem" -noout -fingerprint -sha256 | cut -d= -f2)"
+EOS
+}
+# sso_cert_check: SAML signatures only verify when Ceph's stored SP cert and the Keycloak clients'
+# certs are the new leaf; a renewal that misses one shows up as "Invalid requester" at login.
+sso_cert_check() {
+    local want got suf
+    want=$(openssl x509 -in "$WORK/leaf.pem" -outform der | base64 -w0)
+    got=$(ceph dashboard sso show saml2 2>/dev/null | jq -r '.onelogin_settings.sp.x509cert // empty
+        | split("-----END CERTIFICATE-----")[0] | gsub("-----BEGIN CERTIFICATE-----|\\s"; "")') || got=""
+    if [[ $got == "$want" ]]; then ok "Ceph SSO signs with the new certificate"
+    else warn "Ceph SSO signs with another certificate than $CERT_DIR's: Keycloak answers \"Invalid requester\"; re-run --apply"; fi
+    for suf in $KC_CERT_CLIENTS; do
+        got=$(kc_find "https://$DOMAIN:$suf" | jq -r '[.attributes["saml.signing.certificate"], .attributes["saml.encryption.certificate"]] | unique | join(" ")') || got=""
+        if [[ $got == "$want" ]]; then ok "Keycloak client https://$DOMAIN:$suf has the new certificate"
+        else warn "Keycloak client https://$DOMAIN:$suf has another (or no) certificate: SSO fails; re-run --apply"; fi
+    done
 }
 
 step_rancher() {
@@ -720,8 +869,18 @@ step_rancher() {
     jq -n --arg h "https://$DOMAIN:10443" --rawfile md "$WORK/idp-metadata.xml" \
         '{rancherApiHost: $h, idpMetadataContent: $md}' > "$WORK/authconfig.json"
     kubectl patch authconfigs.management.cattle.io keycloak --type merge --patch-file "$WORK/authconfig.json" >/dev/null
-    kubectl -n cattle-system rollout restart deploy/rancher >/dev/null
-    kubectl -n cattle-system rollout status deploy/rancher --timeout=600s
+    rancher_restart
+}
+rancher_restart() {
+    # Rancher pods carry a required per-host anti-affinity and maxUnavailable 0: on a single node
+    # a rolling restart's extra pod never schedules, so replace the one pod instead.
+    if (( ${#NODES[@]} == 1 )); then
+        kubectl -n cattle-system delete pod -l app=rancher --timeout=300s >/dev/null
+        kubectl -n cattle-system wait --for=condition=Ready pod -l app=rancher --timeout=600s
+    else
+        kubectl -n cattle-system rollout restart deploy/rancher >/dev/null
+        kubectl -n cattle-system rollout status deploy/rancher --timeout=600s
+    fi
 }
 
 md_check() {  # md_check PORT PATH EXPECTED_ENTITY_ID
@@ -747,7 +906,9 @@ domain_check() {
         echo "    SHA-256 $(openssl x509 -in "$c" -noout -fingerprint -sha256 | cut -d= -f2)"
     done
     want=$(chain_fps "$WORK/server.cert")
-    for p in 443 5443 9999 6080 7443 8005 10443; do
+    # Ceph restful: haproxy-ha publishes it on VIP:8005; a single node has no haproxy-ha, only the mgr's 8003
+    local rest=8005; (( ${#NODES[@]} > 1 )) || rest=8003
+    for p in 443 5443 9999 6080 7443 $rest 10443; do
         echo | timeout 10 openssl s_client -connect "$DOMAIN:$p" -servername "$DOMAIN" -showcerts \
             > "$WORK/served.pem" 2>/dev/null || true
         served=$(chain_fps "$WORK/served.pem")
@@ -793,12 +954,16 @@ step_verify() {
     md_check 7443 /ceph/auth/saml2/metadata "https://$DOMAIN:7443/ceph/auth/saml2/metadata"
     md_check 10443 /v1-saml/keycloak/saml/metadata "https://$DOMAIN:10443/v1-saml/keycloak/saml/metadata"
     md_check 10443 /auth/realms/master/protocol/saml/descriptor "https://$DOMAIN:10443/auth/realms/master"
+    s=$(curl -s -o /dev/null -w '%{redirect_url}' --max-time 20 --resolve "$DOMAIN:10443:$VIP" "https://$DOMAIN:10443/auth/admin/") || s=""
+    if [[ $s == "https://$DOMAIN:10443/"* ]]; then ok "Keycloak /auth/admin/ -> $s"
+    else warn "Keycloak /auth/admin/ redirects to '${s:-nothing}', not $DOMAIN (ingress keycloak/*-fqdn-admin missing?)"; fi
     s=$(curl -s --max-time 20 --resolve "$DOMAIN:9999:$VIP" "https://$DOMAIN:9999/api/openstack/skyline/api/v1/sso") || s=""
     if [[ $s == *"https://$DOMAIN:5443/v3/auth/OS-FEDERATION/websso"* ]]; then ok "Skyline SSO starts at https://$DOMAIN:5443"
     else warn "Skyline SSO URL does not point at https://$DOMAIN:5443: ${s:0:200}"; fi
     s=$(kubectl get clusters.management.cattle.io -o jsonpath='{range .items[*]}{.spec.displayName}={.status.conditions[?(@.type=="Ready")].status} {end}') || s=""
     [[ $s != *=False* && -n $s ]] && ok "Rancher clusters: $s" || warn "Rancher clusters: $s"
     echo "Ceph: $(ceph health 2>&1 | head -1); $(ceph dashboard sso status 2>&1)"
+    sso_cert_check
 }
 
 # ------------------------------------------------------------------ rollback
@@ -814,13 +979,13 @@ do_rollback() {
         say "Rancher"
         jq '{rancherApiHost, idpMetadataContent}' "$BK/k8s/authconfig-keycloak.json" > "$WORK/authconfig.json"
         kubectl patch authconfigs.management.cattle.io keycloak --type merge --patch-file "$WORK/authconfig.json" >/dev/null
-        kubectl -n cattle-system rollout restart deploy/rancher >/dev/null
-        kubectl -n cattle-system rollout status deploy/rancher --timeout=600s
+        rancher_restart
     fi
     if begun k8s; then
         say "k3s"
-        kubectl -n cattle-system delete ingress rancher-fqdn --ignore-not-found
-        kubectl -n keycloak delete ingress keycloak-fqdn --ignore-not-found
+        # by label: the Keycloak one is keycloak-fqdn (3.1) or keycloak-keycloakx-fqdn (3.2)
+        kubectl -n cattle-system delete ingress -l app.kubernetes.io/managed-by=set-domain.sh --ignore-not-found
+        kubectl -n keycloak delete ingress -l app.kubernetes.io/managed-by=set-domain.sh --ignore-not-found
         kubectl -n cattle-system delete secret "$SECRET" --ignore-not-found
         kubectl -n keycloak delete secret "$SECRET" --ignore-not-found
     fi
@@ -841,7 +1006,7 @@ do_rollback() {
         # paths that did not exist before the run, incl. a keystone.conf.d this script created
         pipe_to "$n" "xargs -r rm -rf" < "$BK/nodes/$n.absent"
         run "$n" "systemctl daemon-reload; rm -rf $STAGE"
-        node_restart | on "$n" || warn "services on $n need a look (see above)"
+        node_restart | on "$n" "$n" || warn "services on $n need a look (see above)"
     done
     for n in $(sed -n 's/^compute://p' "$BK/steps"); do
         say "Compute $n"
@@ -854,6 +1019,14 @@ do_rollback() {
         while read -r r; do [[ -n $r ]] && args+=(--remote-id "$r"); done < "$BK/keystone-remote-ids"
         os identity provider set "$IDP" "${args[@]}"
         ok "$IDP remote IDs: $(os identity provider show "$IDP" -f json | jq -c .remote_ids)"
+    fi
+    if begun frontend; then
+        say "Keycloak frontend URL"
+        r=$(jq -r '.attributes.frontendUrl // empty' "$BK/keycloak/realm-master.json")
+        kc GET "" | jq --arg u "$r" '{attributes: (.attributes
+            | if $u == "" then del(.frontendUrl) else .frontendUrl = $u end)}' > "$WORK/realm.json"
+        kc PUT "" --data-binary @"$WORK/realm.json" >/dev/null
+        ok "master realm frontendUrl ${r:-removed}"
     fi
     if begun keycloak && [[ -f $BK/keycloak/changes ]]; then
         say "Keycloak"
@@ -894,7 +1067,12 @@ main() {
     VIP=$(tune cubesys.control.vip)
     IFS=, read -r -a NODES <<<"$(tune cubesys.control.addrs)"
     IFS=, read -r -a HOSTS <<<"$(tune cubesys.control.hosts)"
-    [[ -n $VIP && ${#NODES[@]} -gt 0 && ${#NODES[@]} -eq ${#HOSTS[@]} ]] || die "cannot read VIP / control nodes from /etc/settings.txt (HA clusters only)"
+    if [[ -z $VIP && $(tune cubesys.ha) == false ]]; then
+        # single node: no VIP; its management address is what KC_HOSTNAME and the platform's clients use
+        VIP=$(tune "net.if.addr.$(tune cubesys.management)")
+        NODES=("$VIP") HOSTS=("$(hostname -s)")
+    fi
+    [[ -n $VIP && ${#NODES[@]} -gt 0 && ${#NODES[@]} -eq ${#HOSTS[@]} ]] || die "cannot read VIP / control nodes from /etc/settings.txt"
     SELF=""
     for t in "${NODES[@]}"; do
         if ip -o -4 addr show | grep -q " $t/"; then SELF=$t; fi
@@ -925,6 +1103,7 @@ main() {
 
     if [[ $MODE == verify ]]; then
         build_certs "$DOMAIN" "$CERT_DIR" "$WORK"
+        kc_init
         step_verify
         rm -rf "$WORK"
         say "Result"
@@ -946,7 +1125,9 @@ main() {
     confirm "Users lose SSO sessions; each node's services restart in turn; Rancher restarts."
     : > "$BK/steps"
     step_backup
+    step_agent_tls
     step_keycloak
+    step_frontend
     step_keystone
     step_k8s
     step_nodes

@@ -8,13 +8,15 @@
 | --- | --- | --- |
 | `certbot-generator.sh` | Mac / 工作機 | 為 `SUBDOMAIN.bigstack.co` 申請 Let's Encrypt **RSA 2048** 憑證（Cloudflare DNS 驗證），建立 A 記錄並排程 90 天後自動刪除；輸出 `FQDN.pem` + `FQDN.key` 到目前目錄 |
 | `ssl-tool.sh` | 任何地方 | 檢視、驗證、轉換憑證／私鑰／PFX（見下方詳細說明） |
-| `set-domain.sh` | CubeCOS control node（root） | 把叢集對外名稱從 VIP 改成 FQDN：所有對外 port 的 TLS 憑證、SAML SSO、Keycloak clients；也用於憑證續約 |
-| `fix-ceph-sso-fqdn.sh` | 由 `set-domain.sh` 呼叫 | Ceph Dashboard SAML SSO 設定；必須和 `set-domain.sh` 放在**同一個目錄** |
+| `set-domain.sh` | CubeCOS control node（root） | 把叢集對外名稱從 VIP 改成 FQDN：所有對外 port 的 TLS 憑證、SAML SSO（含 Ceph Dashboard SSO）、Keycloak clients；也用於憑證續約。單一檔案，不需要其他腳本 |
+| `ceph-sso-users.sh` | CubeCOS control node（root），單獨執行 | 為 Keycloak 使用者建立 Ceph dashboard 使用者（見 6.2）。取代舊的 `fix-ceph-sso.sh --users`、`cluster/fix-ceph-sso-add-users.sh`、`cluster/fix-ceph-sso-users.sh` |
 | `ssl-checker.sh` | 任何地方 | 從外部檢查某個 port 實際送出的憑證鏈與信任結果 |
 
 ## CubeCOS 更換 FQDN／SSL 憑證流程
 
-前提：DNS 已把 FQDN 指向叢集 VIP（每台 control node 都要能解析）；憑證必須是 **RSA**（SAML 簽章需要，ECDSA 不行）；叢集為 HA（有 VIP）。已在 CubeCOS 3.1.0 與 3.2.0 上使用過。
+前提：DNS 已把 FQDN 指向叢集 VIP（每台 control node 都要能解析）；憑證必須是 **RSA**（SAML 簽章需要，ECDSA 不行）。支援 HA 與單節點（1CC，`cubesys.ha = false`）：單節點沒有 VIP，會改用該節點的管理 IP（`net.if.addr.<cubesys.management>`），DNS 指向它即可。單節點的差異：keystone 先重啟、等 5000 回 200 才重啟 cube-cos-api（否則 cube-cos-api 會拿到 503 而重啟）；Rancher 因 required anti-affinity 無法 rolling restart，改為刪除 pod 重建；Ceph restful 沒有 haproxy-ha 的 8005，domain check 改測 mgr 的 8003（外部被防火牆擋，屬正常）。支援 CubeCOS 3.1（Keycloak 22）與 3.2（Keycloak 26）。
+
+3.2 的 Keycloak 26 會被平台把 `KC_HOSTNAME` 固定成 `https://VIP:10443/auth`，而且每次開機都會由 `cluster_start` 重新套用，所以直接改 `KC_HOSTNAME` 撐不過重開機。apply 改為設定 master realm 的 `frontendUrl = https://FQDN:10443/auth`（存在 Keycloak DB，重開機不會被蓋掉）。之後 IdP 不論從 IP 或 FQDN 都以 FQDN 回應，Keycloak 登入頁與 admin console 也會導向 FQDN。但 Keycloak 26 的 `/auth/admin/` 轉址仍依 `KC_HOSTNAME`（IP），所以 apply 另建 ingress `keycloak/<keycloak ingress>-fqdn-admin`，把 FQDN 上的 `/auth/admin`、`/auth/admin/` 以 302 導到 `https://FQDN:10443/auth/admin/master/console/`（只比對這兩個路徑；rollback 一併刪除；--verify 會檢查）。check 會以 ⚠️ 顯示這一步；rollback 會還原原本的值。Keycloak ingress 名稱（3.1 `keycloak`、3.2 `keycloak-keycloakx`）會自動偵測。
 
 ### 1. 取得憑證
 
@@ -36,7 +38,7 @@ bash ssl-tool.sh -v -d ./cert        # 鏈是否完整、私鑰是否配對、�
 ### 3. 複製到任一台 control node
 
 ```bash
-scp set-domain.sh fix-ceph-sso-fqdn.sh root@VIP:/root/
+scp set-domain.sh root@VIP:/root/
 scp -r ./cert root@VIP:/root/cert
 ```
 
@@ -50,10 +52,11 @@ bash /root/set-domain.sh cc140.bigstack.co -c /root/cert --verify    # 之後隨
 
 - 輸出符號：✅ 正常、⚠️ 警告（不擋）、❌ 問題（apply 會停下、不做任何變更）。
 - check 每台節點會印一行 `now:`：目前 `server.cert` 幾張、5443／9999 讀哪個檔，可看出原本的問題。
-- apply 會依序做：備份 → Keycloak FQDN clients → keystone remote_id → k3s 10443 ingress（SNI）→ 每台 control node（憑證、SSO、Skyline、Horizon、noVNC、Grafana，逐台重啟）→ compute node 的 noVNC 網址 → Ceph 憑證與 SSO → Rancher → 最後做 domain check。
+- apply 會依序做：備份 → Keycloak FQDN clients →（Keycloak 26）master realm frontendUrl → keystone remote_id → k3s 10443 ingress（SNI）→ 每台 control node（憑證、SSO、Skyline、Horizon、noVNC、Grafana，逐台重啟）→ compute node 的 noVNC 網址 → Ceph 憑證與 SSO → Rancher → 最後做 domain check。
 - 一般會中斷 SSO 登入、各服務逐台重啟、Rancher 重啟；建議離峰執行，並用 tmux／screen（約 10–15 分鐘）。
 - `--fqdn-only`：用於 Keycloak clients **已被手動改成 FQDN** 的叢集（IP clients 不存在），保留現有 clients、只更新憑證，完全不碰 IP clients。
-- 不改：Rancher server-url、OpenStack endpoint、haproxy-ha、內部 URL；用 IP 存取仍走原本的自簽憑證。
+- Rancher `server-url` 已是 FQDN、`agent-tls-mode` 為 `strict`，且 `cacerts` 不簽新憑證時：check 顯示 ⚠️（可忽略），apply 會在換憑證前先改成 `system-store`，否則下游 cluster agent 會出現 `x509: certificate signed by unknown authority`。rollback 不還原這個設定。
+- 不改：Rancher server-url、cacerts、OpenStack endpoint、haproxy-ha、內部 URL；用 IP 存取仍走原本的自簽憑證。
 
 ### 5. 從外部確認
 
@@ -65,7 +68,29 @@ for p in 443 5443 6080 7443 8005 9999 10443; do bash ssl-checker.sh --ca cert/fu
 
 ### 6. 憑證續約
 
-新憑證放進新目錄，重跑同一個 `--apply`（可重複執行，已設定的部分不會改變，只換憑證與 Keycloak 的 SP 憑證），完成後 `--verify`。不要只手動覆蓋 `/var/www/certs`：Keycloak、Ceph、k3s secret、nova 的副本都要一起換，否則 SSO 會壞。
+新憑證放進新目錄，重跑同一個 `--apply`（可重複執行，已設定的部分不會改變，只換憑證、Keycloak 的 SP 憑證與 Ceph SSO），完成後 `--verify`。不要只手動覆蓋 `/var/www/certs`：Keycloak、Ceph、k3s secret、nova 的副本都要一起換，否則 SSO 會壞。
+
+#### 6.1 Ceph SSO：Keycloak 回「Invalid requester」
+
+Keycloak log 出現 `error=invalid_signature`，表示 Ceph SP 簽章用的憑證與 Keycloak Ceph client 存的憑證不同（常見於只換了 `/var/www/certs` 的憑證）。`--verify` 會比對三份憑證：Ceph SSO 存的 SP 憑證、Keycloak 的 ceph 與 cube-cos-api client 憑證，都必須等於 CERT_DIR 的 leaf；不一致時顯示 ⚠️。修復：用正確的 CERT_DIR 重跑 `--apply`（Ceph SSO 會在 active mgr 節點重新 setup，Keycloak client 憑證一併更新）。
+
+```bash
+bash /root/set-domain.sh FQDN -c /root/cert --verify    # 唯讀：含 Ceph SSO / Keycloak 憑證比對
+bash /root/set-domain.sh FQDN -c /root/cert --apply     # 修復
+```
+
+#### 6.2 SSO 登入後沒有權限：建立 Ceph 使用者
+
+Ceph 以 SAML `username` 對應本機 dashboard 使用者，使用者不存在就無法授權。`ceph-sso-users.sh` 只建立缺少的使用者，不修改既有使用者；互動模式先選動作：`1. add` 列出 Keycloak 使用者 → 選人 → 選角色 → 確認後建立；`2. remove` 列出 Ceph dashboard 使用者 → 選人 → 確認後刪除（不會刪 `admin`，Keycloak 使用者保留）。新使用者的 Ceph 密碼是隨機值，SSO 不會用到。可在任一台 control node 執行。
+
+```bash
+scp ceph-sso-users.sh root@VIP:/root/
+bash ceph-sso-users.sh                              # 在終端機：1. add（Keycloak 使用者 → 角色）或 2. remove（Ceph 使用者）
+bash ceph-sso-users.sh --check                      # 唯讀：列出缺少的使用者（exit 2 = 有缺）
+bash ceph-sso-users.sh --apply --role read-only     # 全部建立（預設上限 --max 50）
+```
+
+選項：`--realm`（預設 master）、`--exclude REGEX`（預設跳過 `service-account-`）、`--role`（非互動時預設 read-only）。Keycloak 登入順序：環境變數 `KC_USER`/`KC_PASS` → `admin` + `keycloak-admin-password.tfvars` → 在終端機詢問帳號與密碼（密碼不顯示）。tfvars 登入失敗代表檔案密碼已過期，之後的 terraform apply 也會失敗，請一併更新。
 
 ### 7. Rollback
 
