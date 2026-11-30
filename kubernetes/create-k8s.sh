@@ -285,7 +285,8 @@ main() {
   echo; echo "Kubernetes version"
   list_versions
   local vers=() labels=() v
-  mapfile -t vers < <(printf '%s\n' "${kdm_versions:-$reg_versions}" | grep .)
+  # newest patch of each minor only (lists are sorted newest first); older ones via "enter manually"
+  mapfile -t vers < <(printf '%s\n' "${kdm_versions:-$reg_versions}" | grep . | awk -F. '!seen[$1"."$2]++')
   for v in "${vers[@]}"; do   # local = images already in :5080, online = pulled from the internet
     if grep -qx -- "$v" <<< "$reg_versions"; then labels+=("$v  (local)"); else labels+=("$v  (online)"); fi
   done
