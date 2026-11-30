@@ -96,10 +96,11 @@ install_driver() {
     say WARN "Secure Boot is enabled: the new module may need MOK enrollment at the next boot"
   fi
   say INFO "configuring NVIDIA CUDA repo for ubuntu${ver//./}"
-  local deb=/tmp/cuda-keyring.deb
+  local tmp deb; tmp=$(mktemp -d) || die "mktemp failed"; deb=$tmp/cuda-keyring.deb   # private dir: no /tmp symlink race
   curl -fsSL -o "$deb" "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu${ver//./}/x86_64/cuda-keyring_1.1-1_all.deb" \
     || die "cannot download cuda-keyring"
-  dpkg -i "$deb" >/dev/null || die "dpkg -i cuda-keyring failed"
+  dpkg -i "$deb" >/dev/null || { rm -rf "$tmp"; die "dpkg -i cuda-keyring failed"; }
+  rm -rf "$tmp"
   apt-get update -q || die "apt-get update failed"
   DEBIAN_FRONTEND=noninteractive apt-get install -y "linux-headers-$(uname -r)" nvidia-driver-assistant || die "cannot install headers / nvidia-driver-assistant"
   say INFO "installing the recommended driver, open kernel module"

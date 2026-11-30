@@ -16,6 +16,7 @@ set -euo pipefail
 NS=fleet-default
 k() { ${KUBECTL:-k3s kubectl} "$@"; }   # word splitting intended for "k3s kubectl"
 die() { echo "ERROR: $*" >&2; exit 1; }
+yq_str() { jq -n --arg v "$1" '$v'; }   # JSON string = valid YAML scalar; escapes quotes/newlines in user input
 valid_name() { [[ $1 =~ ^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$ ]]; }   # RFC 1123 label
 
 # pick PROMPT ITEM...: numbered menu on stderr, prints the chosen 0-based index
@@ -111,7 +112,7 @@ metadata:
     cattle.io/creator: norman
 type: Opaque
 stringData:
-  openstackcredentialConfig-password: "$USER_PASS"
+  openstackcredentialConfig-password: $(yq_str "$USER_PASS")
 EOF
   fi
   for i in "${!pool_name[@]}"; do
@@ -123,18 +124,18 @@ metadata:
   name: nc-$cluster-${pool_name[i]}
   namespace: $NS
 activeTimeout: "3000"
-authUrl: "$auth_url"
+authUrl: $(yq_str "$auth_url")
 endpointType: publicURL
-flavorName: "${pool_flavor[i]}"
-floatingipPool: "$floating_pool_name"
-imageName: "$image_name"
+flavorName: $(yq_str "${pool_flavor[i]}")
+floatingipPool: $(yq_str "$floating_pool_name")
+imageName: $(yq_str "$image_name")
 insecure: true
 ipVersion: "4"
 netId: "$network_id"
-region: "$region_name"
+region: $(yq_str "$region_name")
 secGroups: default,default-k8s
 sshPort: "22"
-sshUser: "$ssh_user"
+sshUser: $(yq_str "$ssh_user")
 tenantId: "$project_id"
 userId: "$user_id"
 EOF
