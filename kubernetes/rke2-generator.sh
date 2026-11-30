@@ -1,4 +1,8 @@
 #!/usr/bin/env bash
+# Interactive by default. create-k8s.sh runs it without prompts by setting:
+#   PROJECT_ID REGION   (required together)
+#   MGMT_NET EXT_NET    (ID: floatingipPool / CCM LB floating network; default: first router gateway)
+#   IMAGE_NAME SSH_USER (default: newest ubuntu* image / its os_admin_user property)
 set -euo pipefail
 
 source /etc/admin-openrc.sh
@@ -15,6 +19,34 @@ ensure_flavor() {
   else
     echo "Creating flavor '$name'..."
     openstack flavor create "$name" "$@"
+  fi
+}
+
+# --- 02 for sites without internet: each Helm repo -> bundled chart (chartContent) ---
+# Charts come from CHART_DIR (default ./rke2-config/charts), fetched once on a connected host:
+#   helm pull openstack-cloud-controller-manager --repo https://kubernetes.github.io/cloud-provider-openstack --version 2.36.5
+#   (likewise openstack-cinder-csi 2.36.5, openstack-manila-csi 2.36.3;
+#    csi-driver-nfs --repo https://raw.githubusercontent.com/kubernetes-csi/csi-driver-nfs/master/charts --version 4.13.6)
+write_offline_manifest() {
+  local chart_dir=${CHART_DIR:-./rke2-config/charts} out="${dst_dir}/02-additional-manifest-offline.yaml"
+  local name tgz pairs="" missing=""
+  for name in $(awk '$1=="chart:" {print $2}' "$additional_manifest"); do
+    tgz=$(ls "$chart_dir/$name"-[v0-9]*.tgz 2>/dev/null | sort -V | tail -1 || true)
+    if [[ -n $tgz ]]; then pairs+="$name $tgz"$'\n'; else missing+=" $name"; fi
+  done
+  if [[ -n $missing ]]; then
+    echo "Offline manifest skipped: chart archive(s) not in $chart_dir:$missing"; return 0
+  fi
+  awk 'NR==FNR { if ($1 != "") f[$1]=$2; next }
+       $1=="chart:" { name=$2 }
+       $1=="repo:" && (name in f) { cmd="base64 -w0 " f[name]; cmd | getline b; close(cmd); print "  chartContent: " b; next }
+       { print }' <(printf '%s' "$pairs") "$additional_manifest" > "$out"
+  echo "- $out (charts:$(printf '%s' "$pairs" | awk '{printf " %s", $2}'))"
+  # Images those charts deploy: seed :5080 with rancher-operation.sh --download/--upload.
+  if command -v helm >/dev/null; then
+    printf '%s' "$pairs" | while read -r name tgz; do helm template "$name" "$tgz" --namespace kube-system 2>/dev/null; done \
+      | sed -nE 's/^[[:space:]]*(- )?image:[[:space:]]*"?([^"[:space:]]+)"?.*/\2/p' | sort -u > "${dst_dir}/chart-images.txt"
+    echo "- ${dst_dir}/chart-images.txt ($(grep -c . "${dst_dir}/chart-images.txt") images; bash rancher-operation.sh --download chart-images.txt)"
   fi
 }
 
@@ -45,18 +77,18 @@ write_files() {
 
   values=(
     "$USER_PASS"
-    "200"
+    "3000"
     "${OS_AUTH_URL:-}"
     "publicURL"
     "appfw.medium"
-    "$external_network_name"
+    "$floating_pool_name"
     "$image_name"
     "[v] checked"
     "4"
     "$network_id"
     "default,default-k8s"
     "22"
-    "ubuntu"
+    "$ssh_user"
     "$project_id"
     "$user_id"
   )
@@ -83,6 +115,15 @@ write_files() {
     done
     echo "$border"
   } | tee "$outfile"
+
+  # Machine-readable copy for create-k8s.sh (holds the project password, like 01/02).
+  ( umask 077
+    for v in project_id project_name domain_name region_name user_id USER_PASS network_id \
+             image_name ssh_user floating_pool_name external_network_id; do
+      printf '%s=%q\n' "$v" "${!v}"
+    done
+    printf 'auth_url=%q\n' "${OS_AUTH_URL:-}"
+  ) > "${dst_dir}/values.env"
 
   additional_manifest="${dst_dir}/02-additional-manifest.yaml"
   cat > "$additional_manifest" <<CC
@@ -248,6 +289,17 @@ CC
             - cloud-provider=external
           protect-kernel-defaults: false
 CCEY
+  # Nodes pull through every controller's :5080 (one registry per controller, all seeded by upload).
+  local eps
+  eps=$(cubectl node list -r control | awk -F, '$3 ~ /^control/ {printf "%s\"http://%s:5080\"", (n++ ? ", " : ""), $2}' || true)
+  if [[ -n $eps ]]; then
+    { echo "    registries:"; echo "      mirrors:"
+      for r in docker.io registry.k8s.io quay.io registry.rancher.com; do echo "        $r:"; echo "          endpoint: [$eps]"; done
+    } >> "$edit_cluster"
+  else
+    echo "WARNING: controller discovery failed; add rkeConfig.registries to $edit_cluster by hand." >&2
+  fi
+  write_offline_manifest
 
   cubectl node -r control rsync rke2-config
 
@@ -256,6 +308,7 @@ CCEY
   echo "- $outfile"
   echo "- $additional_manifest"
   echo "- $edit_cluster"
+  echo "- ${dst_dir}/values.env"
 }
 
 # --- Regenerate mode: marker found -> rebuild files from previous output ------
@@ -267,7 +320,7 @@ mapfile -t done_projects < <(
   done
 )
 
-if (( ${#done_projects[@]} > 0 )); then
+if [[ -z ${PROJECT_ID:-} ]] && (( ${#done_projects[@]} > 0 )); then
   echo "Projects already initialized (marker found):"
   for i in "${!done_projects[@]}"; do
     printf "%2d. %s\n" "$((i+1))" "${done_projects[$i]}"
@@ -291,14 +344,15 @@ if (( ${#done_projects[@]} > 0 )); then
     external_network_id=$(v02 floating-network-id)
     network_subnet_id=$(v02 subnet-id)
     shareNetworkID=$(v02 shareNetworkID)
-    external_network_name=$(v01 floatingPool)
+    floating_pool_name=$(v01 floatingPool)
+    ssh_user=$(v01 sshUser); ssh_user=${ssh_user:-ubuntu}
     image_name=$(v01 imageName)
     network_id=$(v01 netId)
     project_id=$(v01 tenantId)
     user_id=$(v01 userId)
 
     for v in USER_PASS region_name domain_name external_network_id network_subnet_id shareNetworkID \
-             external_network_name image_name network_id project_id; do
+             floating_pool_name image_name network_id project_id; do
       [[ -n "${!v}" ]] || { echo "ERROR: Could not read $v from $dst_dir. Press Enter at the prompt to run full generation."; exit 1; }
     done
 
@@ -308,96 +362,106 @@ if (( ${#done_projects[@]} > 0 )); then
   fi
 fi
 
-# --- Step 0: list regions & select (auto-pick if single) ---------------------
-echo "Select Region:"
-regions_json=$(openstack region list -c Region -f json)
-
-region_count=$(echo "$regions_json" | jq 'length')
-if (( region_count == 0 )); then
-  echo "No regions returned by OpenStack."; exit 1
-fi
-
-mapfile -t region_names < <(echo "$regions_json" | jq -r '.[].Region')
-
-if (( region_count == 1 )); then
-  region_name="${region_names[0]}"
-  echo "Only one region found."
+if [[ -n ${PROJECT_ID:-} ]]; then
+  # --- Non-interactive: project/region from caller -----------------------------
+  region_name=${REGION:?REGION must be set with PROJECT_ID}
+  export OS_REGION_NAME="$region_name"
+  pj=$(openstack project show "$PROJECT_ID" -f json)
+  project_id=$(jq -r .id <<< "$pj"); project_name=$(jq -r .name <<< "$pj"); domain_id=$(jq -r .domain_id <<< "$pj")
+  domain_name=$(openstack domain show "$domain_id" -c name -f value)
+  echo "Using region: $region_name, domain: $domain_name, project: $project_name ($project_id)"
 else
+  # --- Step 0: list regions & select (auto-pick if single) ---------------------
+  echo "Select Region:"
+  regions_json=$(openstack region list -c Region -f json)
+
+  region_count=$(echo "$regions_json" | jq 'length')
+  if (( region_count == 0 )); then
+    echo "No regions returned by OpenStack."; exit 1
+  fi
+
+  mapfile -t region_names < <(echo "$regions_json" | jq -r '.[].Region')
+
+  if (( region_count == 1 )); then
+    region_name="${region_names[0]}"
+    echo "Only one region found."
+  else
+    i=1
+    for rn in "${region_names[@]}"; do
+      printf "%2d. %s\n" "$i" "$rn"
+      ((i++))
+    done
+    while :; do
+      read -rp "Enter region number: " ridx
+      if [[ "$ridx" =~ ^[0-9]+$ ]] && (( ridx >= 1 && ridx <= ${#region_names[@]} )); then
+        region_name="${region_names[$((ridx-1))]}"
+        break
+      fi
+      echo "Invalid selection."
+    done
+  fi
+
+  # Export so downstream OpenStack CLIs respect it
+  export OS_REGION_NAME="$region_name"
+  echo "Using region: $OS_REGION_NAME"
+
+  # --- Step 1: list domains (exclude 'heat') & select (auto-pick if single) ----
+  echo
+  echo "Select Domain:"
+  domains_json=$(openstack domain list -f json | jq '[.[] | select(.Name != "heat")]')
+
+  dom_count=$(echo "$domains_json" | jq 'length')
+  if (( dom_count == 0 )); then
+    echo "No selectable domains found."; exit 1
+  fi
+
+  mapfile -t domain_lines < <(echo "$domains_json" | jq -r '.[] | "\(.ID)|\(.Name)"')
+
+  if (( dom_count == 1 )); then
+    IFS='|' read -r domain_id domain_name <<< "${domain_lines[0]}"
+    echo "Only one domain found."
+  else
+    i=1
+    for line in "${domain_lines[@]}"; do
+      IFS='|' read -r dom_id dom_name <<< "$line"
+      printf "%2d. %s (%s)\n" "$i" "$dom_name" "$dom_id"
+      ((i++))
+    done
+    while :; do
+      read -rp "Enter domain number: " dom_idx
+      if [[ "$dom_idx" =~ ^[0-9]+$ ]] && (( dom_idx >= 1 && dom_idx <= ${#domain_lines[@]} )); then
+        IFS='|' read -r domain_id domain_name <<< "${domain_lines[$((dom_idx-1))]}"
+        break
+      fi
+      echo "Invalid selection."
+    done
+  fi
+  echo "Using domain: $domain_name ($domain_id)"
+
+  # --- Step 2: list projects in domain, exclude admin/_diagnostics/service -----
+  echo
+  echo "Select Project in domain '$domain_name':"
+  projects_json=$(openstack project list --domain "$domain_id" -f json)
+  projects_json=$(echo "$projects_json" | jq '[.[] | select(.Name != "admin" and .Name != "_diagnostics" and .Name != "service")]')
+
+  if [[ "$(echo "$projects_json" | jq 'length')" -eq 0 ]]; then
+    echo "No selectable projects found in domain '$domain_name'."; exit 1
+  fi
+
   i=1
-  for rn in "${region_names[@]}"; do
-    printf "%2d. %s\n" "$i" "$rn"
+  mapfile -t project_lines < <(echo "$projects_json" | jq -r '.[] | "\(.ID)|\(.Name)"')
+  for line in "${project_lines[@]}"; do
+    IFS='|' read -r proj_id proj_name <<< "$line"
+    printf "%2d. %s (%s)\n" "$i" "$proj_name" "$proj_id"
     ((i++))
   done
-  while :; do
-    read -rp "Enter region number: " ridx
-    if [[ "$ridx" =~ ^[0-9]+$ ]] && (( ridx >= 1 && ridx <= ${#region_names[@]} )); then
-      region_name="${region_names[$((ridx-1))]}"
-      break
-    fi
-    echo "Invalid selection."
-  done
+
+  read -rp "Enter project number: " proj_idx
+  if ! [[ "$proj_idx" =~ ^[0-9]+$ ]] || (( proj_idx < 1 || proj_idx > ${#project_lines[@]} )); then
+    echo "Invalid selection."; exit 1
+  fi
+  IFS='|' read -r project_id project_name <<< "${project_lines[$((proj_idx-1))]}"
 fi
-
-# Export so downstream OpenStack CLIs respect it
-export OS_REGION_NAME="$region_name"
-echo "Using region: $OS_REGION_NAME"
-
-# --- Step 1: list domains (exclude 'heat') & select (auto-pick if single) ----
-echo
-echo "Select Domain:"
-domains_json=$(openstack domain list -f json | jq '[.[] | select(.Name != "heat")]')
-
-dom_count=$(echo "$domains_json" | jq 'length')
-if (( dom_count == 0 )); then
-  echo "No selectable domains found."; exit 1
-fi
-
-mapfile -t domain_lines < <(echo "$domains_json" | jq -r '.[] | "\(.ID)|\(.Name)"')
-
-if (( dom_count == 1 )); then
-  IFS='|' read -r domain_id domain_name <<< "${domain_lines[0]}"
-  echo "Only one domain found."
-else
-  i=1
-  for line in "${domain_lines[@]}"; do
-    IFS='|' read -r dom_id dom_name <<< "$line"
-    printf "%2d. %s (%s)\n" "$i" "$dom_name" "$dom_id"
-    ((i++))
-  done
-  while :; do
-    read -rp "Enter domain number: " dom_idx
-    if [[ "$dom_idx" =~ ^[0-9]+$ ]] && (( dom_idx >= 1 && dom_idx <= ${#domain_lines[@]} )); then
-      IFS='|' read -r domain_id domain_name <<< "${domain_lines[$((dom_idx-1))]}"
-      break
-    fi
-    echo "Invalid selection."
-  done
-fi
-echo "Using domain: $domain_name ($domain_id)"
-
-# --- Step 2: list projects in domain, exclude admin/_diagnostics/service -----
-echo
-echo "Select Project in domain '$domain_name':"
-projects_json=$(openstack project list --domain "$domain_id" -f json)
-projects_json=$(echo "$projects_json" | jq '[.[] | select(.Name != "admin" and .Name != "_diagnostics" and .Name != "service")]')
-
-if [[ "$(echo "$projects_json" | jq 'length')" -eq 0 ]]; then
-  echo "No selectable projects found in domain '$domain_name'."; exit 1
-fi
-
-i=1
-mapfile -t project_lines < <(echo "$projects_json" | jq -r '.[] | "\(.ID)|\(.Name)"')
-for line in "${project_lines[@]}"; do
-  IFS='|' read -r proj_id proj_name <<< "$line"
-  printf "%2d. %s (%s)\n" "$i" "$proj_name" "$proj_id"
-  ((i++))
-done
-
-read -rp "Enter project number: " proj_idx
-if ! [[ "$proj_idx" =~ ^[0-9]+$ ]] || (( proj_idx < 1 || proj_idx > ${#project_lines[@]} )); then
-  echo "Invalid selection."; exit 1
-fi
-IFS='|' read -r project_id project_name <<< "${project_lines[$((proj_idx-1))]}"
 
 # Assign 'admin' role to user 'admin (IAM)' in the selected project
 user_id=$(openstack user list -f json | jq -r '.[] | select(.Name=="admin (IAM)") | .ID')
@@ -416,10 +480,10 @@ mkdir -p "$dst_dir"
 echo
 networks_json=$(openstack network list --project "$project_id" -f json)
 network_id=$(echo "$networks_json" | jq -r '.[] | select(.Name=="private-k8s") | .ID' | head -n1)
-network_subnet_id=$(openstack network show $network_id -f json | jq -r '.subnets[0]')
 if [[ -z "${network_id:-}" ]]; then
   echo "ERROR: Network named 'private-k8s' not found in project '$project_name'."; exit 1
 fi
+network_subnet_id=$(openstack network show "$network_id" -f json | jq -r '.subnets[0]')
 echo "netId: $network_id"
 
 
@@ -463,15 +527,32 @@ if (( ${#ext_net_ids[@]} == 0 )); then
   exit 1
 fi
 
-# Pick the first discovered external network as the default for downstream use
-external_network_id="${ext_net_ids[0]}"
-external_network_name="${ext_net_name_by_id[$external_network_id]}"
-echo "Using floatingPool: $external_network_name ($external_network_id)"
+# Node FIPs (floatingipPool) come from MGMT_NET, LB FIPs (CCM) from EXT_NET; both need a router
+# gateway on private-k8s. Default to the first discovered gateway for both.
+floating_pool_id=${MGMT_NET:-${ext_net_ids[0]}}
+external_network_id=${EXT_NET:-${ext_net_ids[0]}}
+for id in "$floating_pool_id" "$external_network_id"; do
+  [[ -n "${ext_net_name_by_id[$id]+x}" ]] || {
+    echo "ERROR: no router on private-k8s has a gateway on network $id (found: ${ext_net_ids[*]})."; exit 1; }
+done
+floating_pool_name="${ext_net_name_by_id[$floating_pool_id]}"
+echo "Using floatingPool: $floating_pool_name ($floating_pool_id)"
+echo "Using LB floating network: ${ext_net_name_by_id[$external_network_id]} ($external_network_id)"
 
-echo 
-echo "Available images:"
-openstack image list -f json | jq -r '.[] | select((.Name | ascii_downcase) | startswith("ubuntu")) | "- \(.Name) (\(.ID))"'
-image_name=$(openstack image list -f json | jq -r '[.[] | select(.Name | startswith("ubuntu"))] | sort_by(.Name) | last | .Name')
+echo
+if [[ -n ${IMAGE_NAME:-} ]]; then
+  image_name=$IMAGE_NAME
+else
+  echo "Available images:"
+  openstack image list -f json | jq -r '.[] | select((.Name | ascii_downcase) | startswith("ubuntu")) | "- \(.Name) (\(.ID))"'
+  image_name=$(openstack image list -f json | jq -r '[.[] | select(.Name | startswith("ubuntu"))] | sort_by(.Name) | last | .Name // empty')
+fi
+[[ -n $image_name ]] || { echo "ERROR: no ubuntu image found; set IMAGE_NAME."; exit 1; }
+# sshUser = image property os_admin_user (older clients return properties as a "k='v', ..." string)
+ssh_user=${SSH_USER:-$(openstack image show "$image_name" -f json | jq -r '.properties
+  | if type == "object" then .os_admin_user else (capture("os_admin_user=.(?<u>[^\u0027,]*)").u) end // empty')}
+ssh_user=${ssh_user:-ubuntu}
+echo "Using image: $image_name (sshUser: $ssh_user)"
 
 # --- Step 4: get user id by project name (best-effort heuristics) ------------
 user_id=""
