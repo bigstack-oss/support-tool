@@ -2,6 +2,26 @@
 # set -e is intentionally not used to allow graceful error messages.
 set -uo pipefail
 
+usage() {
+  echo "Usage: bash $0 [SERVER_ID]"
+  echo "With SERVER_ID, skip selection and start the password-change flow."
+  echo "Without SERVER_ID, select a domain, project, and server interactively."
+}
+
+if (( $# > 1 )); then
+  usage >&2
+  exit 1
+fi
+case "${1:-}" in
+  -h|--help) usage; exit 0 ;;
+  -*) usage >&2; exit 1 ;;
+esac
+if (( $# == 1 )) && [[ -z "$1" ]]; then
+  echo "ERROR: SERVER_ID cannot be empty." >&2
+  exit 1
+fi
+REQUESTED_SERVER_ID="${1:-}"
+
 LOG_FILE="/var/log/support-set-vm-password.log"
 [ -w "$(dirname "$LOG_FILE")" ] || LOG_FILE="./support-set-vm-password.log"
 
@@ -43,6 +63,7 @@ pick_from_list() {
   fi
 }
 
+select_server() {
 # --- STEP 1: LIST DOMAINS (EXCLUDE 'HEAT') & SELECT (AUTO-PICK IF SINGLE) ----
 echo
 echo "Select Domain:"
@@ -133,6 +154,17 @@ while :; do
   fi
   echo "Invalid selection."
 done
+}
+
+if [[ -n "$REQUESTED_SERVER_ID" ]]; then
+  SERVER_ID="$REQUESTED_SERVER_ID"
+  SERVER_NAME=$(openstack server show "$SERVER_ID" -f value -c name) || {
+    log "ERROR: Could not find or access server '$SERVER_ID'."
+    exit 1
+  }
+else
+  select_server
+fi
 echo "Using server: $SERVER_NAME ($SERVER_ID)"
 
 # --- STEP 3.1: VERIFY VM STATE & OFFER TO POWER ON ---------------------------
