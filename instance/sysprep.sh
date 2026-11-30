@@ -9,7 +9,6 @@ sudo rm -f /etc/netplan/*.yaml
 # Clear logs
 sudo find /var/log -type f -exec truncate -s 0 {} \;
 # Clear bash history
-rm /home/ubuntu/self-sysprep.sh
 history -c && history -w
 sudo sync
 sudo poweroff

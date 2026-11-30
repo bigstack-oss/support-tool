@@ -6,15 +6,17 @@
 #        fix with rancher-operation.sh: --download on an internet host, carry, --upload on the offline site.
 #   sudo bash k8s-status.sh --retry    after uploading images: restart pods stuck in ErrImagePull/ImagePullBackOff
 #        (server node); on a worker (no kubeconfig): crictl pull the failed images, the kubelet then starts the pods.
-#        (the kubelet otherwise retries on its own, with back-off up to 5 min). The only option that changes anything.
-#   sudo bash k8s-status.sh --net      only the connectivity check: route, DNS, rke2 proxy, and per registry
+#        (the kubelet otherwise retries on its own, with back-off up to 5 min).
+#   sudo bash k8s-status.sh --retry-hard [--yes]   stop rke2-server/agent, rke2-killall.sh, check nothing is left, start.
+#        Every pod on this node goes down. For "failed to reconcile with local datastore" loops (stale etcd). Asks first.
+#   sudo bash k8s-status.sh --net     only the connectivity check: route, DNS, rke2 proxy, and per registry
 #        (docker.io, registry.k8s.io, quay.io, registry.rancher.com, nvcr.io) DNS + HTTPS. NET_URLS overrides the list.
 #   sudo bash k8s-status.sh --used [FILE]      write every image this node holds and every image the cluster's pods use
 #        (default ./used-images.txt), fully qualified: feed it to rancher-operation.sh --download to pre-seed the next site.
 #   sudo env KUBECTL_INSECURE_SKIP_TLS_VERIFY=yes bash k8s-status.sh
 #        temporarily skip Kubernetes API certificate verification (insecure; diagnostics only).
 # Checks in order: host -> internet -> cloud-init -> rancher-system-agent -> registries -> rke2 service -> image pulls -> node/pods -> cluster agent.
-# Read-only. Exit 0 when no [ERROR] in the last pass.
+# Read-only except --retry / --retry-hard. Exit 0 when no [ERROR] in the last pass.
 set -uo pipefail
 
 R=${ROOT:-}                       # test hook: prefix for file paths
@@ -91,6 +93,16 @@ check_registries() {
   (( n > 0 )) || say WARN "no registry mirror on this node (cluster spec rkeConfig.registries empty): images pull from the internet"
 }
 
+# Datastore fatal in the last 2 min + systemd auto-restarts + an etcd still running = stale etcd (cmp-fw-33).
+# NRestarts resets on a manual start, so this clears right after --retry-hard (old fatals still in the journal).
+STALE=no
+stale_etcd() {
+  local n; n=$(systemctl show -p NRestarts --value "$1" 2>/dev/null)
+  [[ $n =~ ^[0-9]+$ ]] && (( n >= 3 )) || return 1
+  journalctl -u "$1" --since -2min -o cat --no-pager 2>/dev/null | grep -q 'failed to reconcile with local datastore' || return 1
+  pgrep -x etcd >/dev/null
+}
+
 check_rke2() {
   local svc v
   if [[ ! -x $RKE/bin/rke2 && ! -x /usr/local/bin/rke2 ]]; then
@@ -103,6 +115,9 @@ check_rke2() {
     else say ERROR "$svc not active ($(systemctl show -p ActiveState,SubState --value "$svc" | tr '\n' ' '))"; fi
     each ERROR "$svc: " < <(journalctl -u "$svc" --since "-${SINCE:-15min}" -o cat --no-pager 2>/dev/null \
       | tail_err 'level=(error|fatal)' 'learner management|runtime core not ready|Waiting for|retrying|DesiredSet - Replace Wait|failed to resume job')
+    if stale_etcd "$svc"; then
+      STALE=yes; say ERROR "$svc: restart loop on an etcd left from an earlier run; waiting will not fix it: sudo bash $0 --retry-hard"
+    fi
     return 0
   done
   say INFO "rke2 installed ($v) but no rke2-server/rke2-agent enabled yet (plan not applied)"
@@ -223,6 +238,27 @@ retry_pulls() {
   echo "$n pod(s) restarted; follow with: sudo bash $0 --watch"
 }
 
+# Containerd-shims keep etcd/kube-apiserver alive after rke2 exits; a stuck etcd then fails every new rke2-server
+# with "failed to reconcile with local datastore" (cmp-fw-33, 2026-11-26). Same steps as done by hand there.
+retry_hard() {
+  local svc a left killall=$R/usr/local/bin/rke2-killall.sh
+  for svc in rke2-server rke2-agent ''; do systemctl is-enabled --quiet "$svc" 2>/dev/null && break; done
+  [[ -n $svc ]] || { echo "no rke2-server/rke2-agent enabled on this node" >&2; return 1; }
+  [[ -x $killall ]] || { echo "$killall not found" >&2; return 1; }
+  echo "Stops $svc and kills every container on $(hostname): all pods here go down (single control-plane node = cluster API down)."
+  if [[ ${1:-} != --yes ]]; then
+    read -r -p "Type yes to continue: " a || a=
+    [[ $a == yes ]] || { echo "aborted, nothing changed"; return 1; }
+  fi
+  systemctl stop "$svc" || return 1
+  "$killall" >/dev/null 2>&1 || { echo "rke2-killall.sh failed; $svc left stopped" >&2; return 1; }
+  if left=$(pgrep -a -x 'etcd|kube-apiserver|containerd-shim.*'); then
+    printf 'still running, %s NOT started:\n%s\n' "$svc" "$left"; return 1
+  fi
+  systemctl start --no-block "$svc" || return 1
+  echo "$svc starting; follow: sudo bash $0 --watch"
+}
+
 # Internet reachability of the registries a cluster pulls from. None reachable is a WARN, not an ERROR:
 # an offline site gets everything from the registry mirror (checked in check_registries).
 NET_URLS=${NET_URLS:-"https://registry-1.docker.io/v2/ https://registry.k8s.io/v2/ https://quay.io/v2/ https://registry.rancher.com/v2/ https://nvcr.io/v2/"}
@@ -259,9 +295,10 @@ pass() {
 
 main() {
   [[ $(id -u) == 0 || -n $R ]] || { echo "Run with sudo." >&2; return 1; }
-  [[ ${1:-} == -h || ${1:-} == --help ]] && { sed -n 2,12p "$0"; return 0; }
+  [[ ${1:-} == -h || ${1:-} == --help ]] && { sed -n 2,15p "$0"; return 0; }
   [[ $KUBECTL_INSECURE_SKIP_TLS_VERIFY == no ]] || say WARN "kubectl TLS verification disabled; API server identity is not verified"
   if [[ ${1:-} == --retry ]]; then retry_pulls; return; fi
+  if [[ ${1:-} == --retry-hard ]]; then retry_hard "${2:-}"; return; fi
   if [[ ${1:-} == --net ]]; then check_internet; return 0; fi
   if [[ ${1:-} == --used ]]; then collect_used "${2:-used-images.txt}"; return; fi
   if [[ ${1:-} == --missing ]]; then
@@ -269,7 +306,10 @@ main() {
     collect_missing "${2:-missing-images.txt}"; return
   fi
   pass
-  if [[ $WATCH == yes ]]; then while sleep "${INTERVAL:-5}"; do pass; done; fi
+  if [[ $WATCH == yes ]]; then
+    while [[ $STALE == no ]] && sleep "${INTERVAL:-5}"; do pass; done
+    echo "watch stopped: rke2 will not recover on its own. Run: sudo bash $0 --retry-hard   (then --watch again)"
+  fi
   (( ERRORS == 0 ))
 }
 if [[ ${BASH_SOURCE[0]} == "$0" ]]; then main "$@"; fi
