@@ -1,6 +1,6 @@
 # Rancher 下游 RKE2 叢集工具
 
-`kubernetes/` 下用來在 CubeCOS 上建立、追蹤、排查下游 RKE2 cluster（OpenStack node driver）與離線補 image 的腳本。內容整理自 2026-11 離線站點與實驗環境的處理經驗。
+`kubernetes/` 下用來在 CubeCOS 上建立（第一步：`create-k8s.sh`）、追蹤、排查下游 RKE2 cluster（OpenStack node driver）與離線補 image 的腳本。內容整理自 2026-11 離線站點與實驗環境的處理經驗。
 
 本文件涵蓋 5 支工具：`create-k8s.sh`、`rke2-generator.sh`、`rancher-operation.sh`、`k8s-status.sh`、`rancher-node-ssh-with-kubeconfig.sh`。Rancher 升級相關腳本見[第 8 節](#8-rancher-升級與其他腳本待驗證後補充)，驗證後再補充。
 
@@ -43,6 +43,51 @@
 
 ## 2. 常用流程
 
+順序：**建立（2.1）→ 離線站點補 image（2.2，建立前或缺 image 時）→ 卡住時診斷（2.3）**。
+
+### 2.1 建立下游 RKE2 cluster（第一步）
+
+先有 cluster 才有後面的追蹤與診斷。一律從 `create-k8s.sh` 開始；離線站點先依 2.2 把 image 備進 `:5080`。
+
+**用 `create-k8s.sh` 一次建好**（`--dry-run` 先看摘要；dry-run 仍會執行 `project_create` 與 `rke2-generator.sh`，兩者會改 OpenStack）：
+
+```bash
+bash create-k8s.sh --dry-run
+bash create-k8s.sh
+bash rancher-operation.sh --watch <cluster>
+```
+
+**只有需要在 Rancher UI 手動建時**，才改用 `rke2-generator.sh`：
+
+1. Controller 上：`bash rke2-generator.sh`，選 region / domain / project
+2. Rancher UI 建 cluster，貼入：
+   - `01-rke2-config.txt` 的值（OpenStack 連線資訊）
+   - `02-additional-manifest-offline.yaml`（離線站點）或 `02-additional-manifest.yaml`（有網路）→ Additional Manifest
+   - `03-edit-cluster.yaml` 的 `registries` 段 → Edit as YAML，放在 `spec.rkeConfig` 下
+3. 確認 cluster 要的 image 已在 `:5080`（RKE2 core + 所選 CNI + chart images，見 2.2）
+4. 跟進度：`bash rancher-operation.sh --watch <cluster>`
+
+### 2.2 離線站點補 image
+
+| 來源 | 什麼時候 |
+|---|---|
+| RKE2 release 的 `rke2-images-core`、`rke2-images-calico` 或 `rke2-images-cilium`（`.linux-amd64.txt`） | 新 RKE2 版本 / 新站點，**整包先備好** |
+| `rke2-generator.sh` 產生的 `chart-images.txt` | CCM / Cinder / Manila / NFS CSI |
+| `k8s-status.sh --missing` | 節點上還缺的（補漏用） |
+| `k8s-status.sh --used` | 已跑起來的 cluster 實際用到的全部 image，拿去預備下一個站點 |
+
+```bash
+# 有網路的主機（例：cc141）
+bash rancher-operation.sh --download images.txt offline-images-xxx
+# 帶到站點 controller
+cd /絕對路徑/ && bash rancher-operation.sh --upload offline-images-xxx
+bash rancher-operation.sh --verify images.txt         # 例：46/46 ok
+```
+
+> `--missing` 只列出**已經失敗過**的 image。補一個、往前一步、再缺下一個，會來回很多次；先用 release 的完整清單。
+
+### 2.3 Cluster 卡住（診斷）
+
 兩端搭配：Rancher 端在 CubeCOS controller 用 `rancher-operation.sh`；節點端在下游 VM 內用 `k8s-status.sh`。
 
 `rancher-operation.sh --connect` 會先把 `k8s-status.sh` 複製到 VM，所以兩支通常這樣搭配：
@@ -61,27 +106,6 @@ bash rancher-operation.sh --connect <cluster> <machine> -- sudo bash k8s-status.
 
 controller 端每次執行的輸出都存在 `/var/log/kubernetes/`。
 
-### 2.1 建新的下游 RKE2 cluster
-
-**建議：`create-k8s.sh` 一次建好**（`--dry-run` 先看摘要；dry-run 仍會執行 `project_create` 與 `rke2-generator.sh`，兩者會改 OpenStack）：
-
-```bash
-bash create-k8s.sh --dry-run
-bash create-k8s.sh
-bash rancher-operation.sh --watch <cluster>
-```
-
-**要在 Rancher UI 手動建時**：
-
-1. Controller 上：`bash rke2-generator.sh`，選 region / domain / project
-2. Rancher UI 建 cluster，貼入：
-   - `01-rke2-config.txt` 的值（OpenStack 連線資訊）
-   - `02-additional-manifest-offline.yaml`（離線站點）或 `02-additional-manifest.yaml`（有網路）→ Additional Manifest
-   - `03-edit-cluster.yaml` 的 `registries` 段 → Edit as YAML，放在 `spec.rkeConfig` 下
-3. 確認 cluster 要的 image 已在 `:5080`（RKE2 core + 所選 CNI + chart images，見 2.3）
-4. 跟進度：`bash rancher-operation.sh --watch <cluster>`
-
-### 2.2 Cluster 卡住
 
 ```text
 controller: bash rancher-operation.sh --watch <cluster> --once   # Rancher 端：機器、plan 失敗、建 VM 失敗
@@ -90,26 +114,7 @@ controller: bash rancher-operation.sh --watch <cluster> --once   # Rancher 端�
 
 - machine pool 設定錯（SG、flavor、network…）→ 在 Rancher UI 改好，再 `bash rancher-operation.sh --cleanup <cluster>`
 - 沒 mirror → `bash rancher-operation.sh --repo <cluster> update`
-- 缺 image → 走 2.3，傳完在 VM 上 `sudo bash k8s-status.sh --retry`
-
-### 2.3 離線補 image
-
-| 來源 | 什麼時候 |
-|---|---|
-| RKE2 release 的 `rke2-images-core`、`rke2-images-calico` 或 `rke2-images-cilium`（`.linux-amd64.txt`） | 新 RKE2 版本 / 新站點，**整包先備好** |
-| `rke2-generator.sh` 產生的 `chart-images.txt` | CCM / Cinder / Manila / NFS CSI |
-| `k8s-status.sh --missing` | 節點上還缺的（補漏用） |
-| `k8s-status.sh --used` | 已跑起來的 cluster 實際用到的全部 image，拿去預備下一個站點 |
-
-```bash
-# 有網路的主機（例：cc141）
-bash rancher-operation.sh --download images.txt offline-images-xxx
-# 帶到站點 controller
-cd /絕對路徑/ && bash rancher-operation.sh --upload offline-images-xxx
-bash rancher-operation.sh --verify images.txt         # 例：46/46 ok
-```
-
-> `--missing` 只列出**已經失敗過**的 image。補一個、往前一步、再缺下一個，會來回很多次；先用 release 的完整清單。
+- 缺 image → 走 2.2，傳完在 VM 上 `sudo bash k8s-status.sh --retry`
 
 ## 3. 各工具
 
@@ -840,7 +845,7 @@ bash rancher-operation.sh --node-cmd <cluster> all --bash fix.sh <arg1> "<arg wi
 | 節點 `registries.yaml` 是 `{"configs":{},"mirrors":null}` | cluster spec 沒有 `registries` | `rancher-operation.sh --repo <cluster> update` |
 | update 後節點仍是 mirrors null | bootstrap 節點的 plan 沒更新 | VM 上手寫 `/etc/rancher/rke2/registries.yaml` 後 `systemctl restart rke2-server`，或刪掉 cluster 重建 |
 | `failed to get runtime image registry.rancher.com/...: i/o timeout` | 沒 mirror，直接連外網 | 同上，mirror 要包含 `registry.rancher.com` |
-| `image pull failed: ... -- not found` | mirror 正常，但 `:5080` 沒這個 image | 補 image（2.3），再 `--retry` |
+| `image pull failed: ... -- not found` | mirror 正常，但 `:5080` 沒這個 image | 補 image（2.2），再 `--retry` |
 | Cilium pod `Init:ImagePullBackOff`，node `Ready=Unknown` | 選了 Cilium 但只帶了 Calico 的 image | 下載 `rke2-images-cilium` 清單 |
 | `no matches for kind "VolumeSnapshotClass"`（cinder-csi helm-install） | snapshot CRD chart 還沒裝（node 未 Ready） | 等 node Ready 後會自動成功 |
 | `dial tcp :10250: connection refused`、`proxy error ... 10250` | node 未 Ready | 先解決 CNI |
