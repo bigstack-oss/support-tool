@@ -140,6 +140,7 @@ controller: bash rancher-operation.sh --watch <cluster> --once   # Rancher 端�
 - **接著自動做**：新 project 時先 `hex_cli app project_create` → 以環境變數無提示呼叫 `rke2-generator.sh`（role、flavor、Manila、01／02／03 與 `values.env`）→ 產生 `./rke2-config/<project>/<cluster>-cluster.yaml` → 顯示摘要、確認後 `kubectl apply` 到本機 Rancher。
 - **會改**：OpenStack（project、role、flavor、Manila share network）與 Rancher（cluster 物件）。`--dry-run` 只是不 apply，`project_create` 與 `rke2-generator.sh` 仍會執行。
 - **注意**：flavor 只列既有的 public flavor；`appfw.*` 在站點第一次跑 `rke2-generator.sh` 後才會出現。
+- **離線站點**：連同 `charts/` 目錄一起複製到 controller（與腳本同層）；離線 manifest 會自動使用。
 - **紀錄**：`/var/log/kubernetes/create-k8s-<時間>.log`（`--dry-run` 為 `create-k8s-dry-run-<時間>.log`），含 `rke2-generator.sh` 的輸出，`password` 列遮蔽。
 
 ### rke2-generator.sh
@@ -157,7 +158,7 @@ controller: bash rancher-operation.sh --watch <cluster> --once   # Rancher 端�
   | `chart-images.txt` | 上述 chart 用到的 image（需 helm） |
   | `03-edit-cluster.yaml` | 含 `registries`：docker.io、registry.k8s.io、quay.io、registry.rancher.com → 每台 controller `:5080` |
 
-- **前置**：離線版需要 chart tgz 放在 `CHART_DIR`（預設 `./rke2-config/charts`），檔頭有 `helm pull` 指令。
+- **前置**：離線版需要 chart tgz。沒設 `CHART_DIR` 時依序找 `./rke2-config/charts`、腳本旁的 `charts/`（support-tool 已附 `kubernetes/charts/` 的 CCM、Cinder CSI、Manila CSI、NFS CSI），同一個 chart 以先找到的目錄為準；設了 `CHART_DIR` 就只找那裡。都找不到時只印 `Offline manifest skipped`，`create-k8s.sh` 會改用線上版 manifest（離線站點會拉不到 chart）。要更新版本，檔頭有 `helm pull` 指令。
 - **會改**：在 project 加 admin role、建立 `appfw.*` flavor。
 - **已知問題**：`imageName` 只找名稱 `ubuntu` 開頭的 image，找不到會是 `null`，需手動填。
 - **紀錄**：單獨執行時寫 `/var/log/kubernetes/rke2-generator-<時間>.log`，01-rke2-config 表的 `password` 列在 log 內遮成 `<masked>`；由 `create-k8s.sh` 呼叫時併入 create-k8s 的 log。
