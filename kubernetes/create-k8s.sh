@@ -14,6 +14,20 @@
 set -euo pipefail
 
 NS=fleet-default
+LOG_DIR=${LOG_DIR:-/var/log/kubernetes}   # run logs
+# Log lines with the "| <n> | password | <value> |" row of 01-rke2-config masked.
+mask_secrets() { sed -u -E 's/^(\|[[:space:]]*[0-9]+[[:space:]]*\|[[:space:]]*password[[:space:]]*\|[[:space:]]*)[^|]*[^|[:space:]]/\1<masked>/'; }
+# Copy everything this run prints to $LOG_DIR/<NAME>-<timestamp>.log (owner-only, password masked).
+# Skipped when a parent script already logs (K8S_RUN_LOG exported); warn and go on if not writable.
+start_log() {
+  [[ -z ${K8S_RUN_LOG:-} ]] || return 0
+  { mkdir -p "$LOG_DIR" && touch "$LOG_DIR/.w" && rm -f "$LOG_DIR/.w"; } 2>/dev/null \
+    || { echo "WARN: $LOG_DIR not writable; no log file" >&2; return 0; }
+  K8S_RUN_LOG=$LOG_DIR/$1-$(date +%Y%m%d-%H%M%S).log; export K8S_RUN_LOG
+  ( umask 077; : >> "$K8S_RUN_LOG" )
+  exec > >(tee >(mask_secrets >> "$K8S_RUN_LOG")) 2> >(tee >(mask_secrets >> "$K8S_RUN_LOG") >&2)   # stderr stays stderr
+  echo "log: $K8S_RUN_LOG"
+}
 k() { ${KUBECTL:-k3s kubectl} "$@"; }   # word splitting intended for "k3s kubectl"
 die() { echo "ERROR: $*" >&2; exit 1; }
 yq_str() { jq -n --arg v "$1" '$v'; }   # JSON string = valid YAML scalar; escapes quotes/newlines in user input
@@ -184,6 +198,7 @@ main() {
   local dry_run=0 i
   [[ ${1:-} == --dry-run ]] && dry_run=1
   cd "$(dirname "$0")"
+  start_log "create-k8s$( (( dry_run )) && echo -dry-run)"
   [[ -f ./rke2-generator.sh ]] || die "rke2-generator.sh not found next to $0"
   source /etc/admin-openrc.sh
   for c in openstack jq curl cubectl; do command -v "$c" >/dev/null || die "$c not found"; done

@@ -5,6 +5,22 @@
 #   IMAGE_NAME SSH_USER (default: newest ubuntu* image / its os_admin_user property)
 set -euo pipefail
 
+LOG_DIR=${LOG_DIR:-/var/log/kubernetes}   # run logs
+# Log lines with the "| <n> | password | <value> |" row of 01-rke2-config masked.
+mask_secrets() { sed -u -E 's/^(\|[[:space:]]*[0-9]+[[:space:]]*\|[[:space:]]*password[[:space:]]*\|[[:space:]]*)[^|]*[^|[:space:]]/\1<masked>/'; }
+# Copy everything this run prints to $LOG_DIR/<NAME>-<timestamp>.log (owner-only, password masked).
+# Skipped when a parent script already logs (K8S_RUN_LOG exported); warn and go on if not writable.
+start_log() {
+  [[ -z ${K8S_RUN_LOG:-} ]] || return 0
+  { mkdir -p "$LOG_DIR" && touch "$LOG_DIR/.w" && rm -f "$LOG_DIR/.w"; } 2>/dev/null \
+    || { echo "WARN: $LOG_DIR not writable; no log file" >&2; return 0; }
+  K8S_RUN_LOG=$LOG_DIR/$1-$(date +%Y%m%d-%H%M%S).log; export K8S_RUN_LOG
+  ( umask 077; : >> "$K8S_RUN_LOG" )
+  exec > >(tee >(mask_secrets >> "$K8S_RUN_LOG")) 2> >(tee >(mask_secrets >> "$K8S_RUN_LOG") >&2)   # stderr stays stderr
+  echo "log: $K8S_RUN_LOG"
+}
+start_log rke2-generator
+
 source /etc/admin-openrc.sh
 
 # --- Flavor helper -----------------------------------------------------------
