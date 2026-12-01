@@ -33,11 +33,18 @@
 
 不寫死 IP：`rancher-operation.sh` 從 `/etc/settings.txt` 讀（`cubesys.control.addrs`、`cubesys.control.vip`），`rke2-generator.sh` 用 `cubectl node list -r control`。每台 controller 有自己的 registry（`:5080`，HTTP，互不同步），所以上傳一律推到每一台。
 
-`rancher-operation.sh` 每次執行的輸出都會另存 log，放在 `/var/log/kubernetes/`（`LOG_DIR` 可改；目錄不可寫時只警告、照常執行）：
+### Log（`/var/log/kubernetes/`）
 
-| 檔案 | 來源 |
-|---|---|
-| `rancher-operation-<option>[-<cluster或清單>]-<時間>.log` | `rancher-operation.sh` 各選項 |
+`create-k8s.sh`、`rke2-generator.sh`、`rancher-operation.sh` 在 controller 上每次執行的畫面輸出都會另存 log。`LOG_DIR` 可改位置；目錄不可寫時只警告、照常執行。log 檔只有擁有者可讀（600）。
+
+| 檔案 | 來源 | 備註 |
+|---|---|---|
+| `create-k8s-<時間>.log`、`create-k8s-dry-run-<時間>.log` | `create-k8s.sh` | 含它呼叫的 `rke2-generator.sh` 輸出（同一份，不另開）；cluster 名稱見 log 內的 Summary；`password` 列同樣遮蔽 |
+| `rke2-generator-<時間>.log` | 單獨執行 `rke2-generator.sh` | 01-rke2-config 表中的 `password` 列在 log 內遮成 `<masked>`，畫面照常顯示 |
+| `rancher-operation-<option>[-<cluster或清單>]-<時間>.log` | `rancher-operation.sh` 各選項 | `--node-cmd` 會連同節點上的輸出一起記錄 |
+| `rancher-node-connect.log` | `rancher-operation.sh --connect` | 互動 ssh 不錄內容，每次連線只記一行（時間、使用者、cluster、machine、IP） |
+
+不寫 log：`k8s-status.sh`（在 VM 上跑，只印到畫面；經 `--node-cmd` 執行時會進 controller 的 log，經 `--connect -- ...` 不會）、`rancher-node-ssh-with-kubeconfig.sh`（在工作站上跑）。使用者鍵入的答案不會寫進 log，選單與最後的 Summary 會。
 
 複製腳本到站點後先比對 `md5sum`，並在**腳本所在目錄**執行；舊版腳本少了新函式會出現 `command not found`。
 
@@ -104,7 +111,7 @@ bash rancher-operation.sh --watch <cluster>
 bash rancher-operation.sh --connect <cluster> <machine> -- sudo bash k8s-status.sh
 ```
 
-controller 端每次執行的輸出都存在 `/var/log/kubernetes/`。
+controller 端每次執行的輸出都存在 `/var/log/kubernetes/`（見 [Log](#logvarlogkubernetes)）。
 
 
 ```text
@@ -133,6 +140,7 @@ controller: bash rancher-operation.sh --watch <cluster> --once   # Rancher 端�
 - **接著自動做**：新 project 時先 `hex_cli app project_create` → 以環境變數無提示呼叫 `rke2-generator.sh`（role、flavor、Manila、01／02／03 與 `values.env`）→ 產生 `./rke2-config/<project>/<cluster>-cluster.yaml` → 顯示摘要、確認後 `kubectl apply` 到本機 Rancher。
 - **會改**：OpenStack（project、role、flavor、Manila share network）與 Rancher（cluster 物件）。`--dry-run` 只是不 apply，`project_create` 與 `rke2-generator.sh` 仍會執行。
 - **注意**：flavor 只列既有的 public flavor；`appfw.*` 在站點第一次跑 `rke2-generator.sh` 後才會出現。
+- **紀錄**：`/var/log/kubernetes/create-k8s-<時間>.log`（`--dry-run` 為 `create-k8s-dry-run-<時間>.log`），含 `rke2-generator.sh` 的輸出，`password` 列遮蔽。
 
 ### rke2-generator.sh
 
@@ -152,6 +160,7 @@ controller: bash rancher-operation.sh --watch <cluster> --once   # Rancher 端�
 - **前置**：離線版需要 chart tgz 放在 `CHART_DIR`（預設 `./rke2-config/charts`），檔頭有 `helm pull` 指令。
 - **會改**：在 project 加 admin role、建立 `appfw.*` flavor。
 - **已知問題**：`imageName` 只找名稱 `ubuntu` 開頭的 image，找不到會是 `null`，需手動填。
+- **紀錄**：單獨執行時寫 `/var/log/kubernetes/rke2-generator-<時間>.log`，01-rke2-config 表的 `password` 列在 log 內遮成 `<masked>`；由 `create-k8s.sh` 呼叫時併入 create-k8s 的 log。
 
 ### rancher-operation.sh
 
