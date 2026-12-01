@@ -5,6 +5,7 @@
 #   IMAGE_NAME SSH_USER (default: newest ubuntu* image / its os_admin_user property)
 set -euo pipefail
 
+SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)   # charts/ fallback for the offline manifest
 LOG_DIR=${LOG_DIR:-/var/log/kubernetes}   # run logs
 # Log lines with the "| <n> | password | <value> |" row of 01-rke2-config masked.
 mask_secrets() { sed -u -E 's/^(\|[[:space:]]*[0-9]+[[:space:]]*\|[[:space:]]*password[[:space:]]*\|[[:space:]]*)[^|]*[^|[:space:]]/\1<masked>/'; }
@@ -39,19 +40,25 @@ ensure_flavor() {
 }
 
 # --- 02 for sites without internet: each Helm repo -> bundled chart (chartContent) ---
-# Charts come from CHART_DIR (default ./rke2-config/charts), fetched once on a connected host:
+# Charts come from CHART_DIR if set; otherwise ./rke2-config/charts, then charts/ next to this script
+# (support-tool ships kubernetes/charts). Fetched once on a connected host:
 #   helm pull openstack-cloud-controller-manager --repo https://kubernetes.github.io/cloud-provider-openstack --version 2.36.5
 #   (likewise openstack-cinder-csi 2.36.5, openstack-manila-csi 2.36.3;
 #    csi-driver-nfs --repo https://raw.githubusercontent.com/kubernetes-csi/csi-driver-nfs/master/charts --version 4.13.6)
 write_offline_manifest() {
-  local chart_dir=${CHART_DIR:-./rke2-config/charts} out="${dst_dir}/02-additional-manifest-offline.yaml"
+  local out="${dst_dir}/02-additional-manifest-offline.yaml" dirs d
   local name tgz pairs="" missing=""
+  if [[ -n ${CHART_DIR:-} ]]; then dirs=("$CHART_DIR"); else dirs=(./rke2-config/charts "$SCRIPT_DIR/charts"); fi
   for name in $(awk '$1=="chart:" {print $2}' "$additional_manifest"); do
-    tgz=$(ls "$chart_dir/$name"-[v0-9]*.tgz 2>/dev/null | sort -V | tail -1 || true)
+    tgz=""
+    for d in "${dirs[@]}"; do   # first directory holding the chart wins; newest version in it
+      tgz=$(ls "$d/$name"-[v0-9]*.tgz 2>/dev/null | sort -V | tail -1 || true)
+      [[ -z $tgz ]] || break
+    done
     if [[ -n $tgz ]]; then pairs+="$name $tgz"$'\n'; else missing+=" $name"; fi
   done
   if [[ -n $missing ]]; then
-    echo "Offline manifest skipped: chart archive(s) not in $chart_dir:$missing"; return 0
+    echo "Offline manifest skipped: chart archive(s) not in ${dirs[*]}:$missing"; return 0
   fi
   awk 'NR==FNR { if ($1 != "") f[$1]=$2; next }
        $1=="chart:" { name=$2 }
