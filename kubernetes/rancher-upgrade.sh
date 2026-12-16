@@ -3,9 +3,11 @@
 # No companion shell scripts required. Sourceable for tests.
 set -Eeuo pipefail
 umask 077
-RELEASE=2026.12.16.43693   # YYYY.MM.DD.<seconds since local midnight>; set when released
+RELEASE=2026.12.16.50682   # YYYY.MM.DD.<seconds since local midnight>; set when released
 
 die() { echo "ERROR: $*" >&2; exit 1; }
+# Shared CephFS (glance) when mounted, else ./rancher-images; OFFLINE_ROOT overrides.
+DEFAULT_OFFLINE_ROOT=$([[ -d /mnt/cephfs/glance ]] && echo /mnt/cephfs/glance/rancher-images || echo "$PWD/rancher-images")
 LOG_DIR=${LOG_DIR:-/var/log/kubernetes}   # run logs, backups and recovery records
 # Copy everything this run prints to $LOG_DIR/<NAME>-<what>-<timestamp>.log; warn and go on if not writable.
 start_log() {
@@ -128,6 +130,19 @@ fetch_cli() {
     echo "WARNING: CLI v$cv unavailable; package has no CLI." >&2; rm -f "$BUNDLE/cli.tgz.part"
   fi
 }
+# Menu "all": download each listed version in its own subshell (own BUNDLE), keep going after a failure, report at the end.
+download_all() {
+  local v n=0 rc total failed=
+  total=$(wc -w <<< "$ALL_TARGETS"); total=${total// /}
+  for v in $ALL_TARGETS; do
+    n=$((n + 1)); echo "=== [$n/$total] Rancher v$v"
+    TARGET=$v; validate_version "$v"; BUNDLE=${OFFLINE_ROOT:-$DEFAULT_OFFLINE_ROOT}/v$v
+    set +e; (set -e; download); rc=$?; set -e
+    (( rc == 0 )) || { failed="$failed v$v"; echo "v$v FAILED (exit $rc); continuing. Re-run to resume." >&2; }
+  done
+  [[ -z $failed ]] || die "Download failed for:$failed"
+  echo "All $total packages OK under ${OFFLINE_ROOT:-$DEFAULT_OFFLINE_ROOT}"
+}
 download() {
   local ref file rc
   for x in curl helm skopeo python3 sha256sum; do need "$x"; done
@@ -149,7 +164,7 @@ download() {
   fi
   [[ "$SCOPE" =~ ^(full|management|openstack|openstack-aws)$ ]] || die 'SCOPE must be openstack, openstack-aws, full or management.'
   [[ "$SCOPE" != management || "$TARGET" == 2.11.* ]] || die 'SCOPE=management is defined only for 2.11.'
-  # New bundles share one image store: offline/vX.Y.Z/images -> ../images (same ref = same file).
+  # New bundles share one image store: rancher-images/vX.Y.Z/images -> ../images (same ref = same file).
   mkdir -p "$BUNDLE"
   if [[ ! -e "$BUNDLE/images" ]]; then mkdir -p "$BUNDLE/../images"; ln -s ../images "$BUNDLE/images"; fi
   # Do not bless unknown leftovers from interrupted/legacy downloads with new hashes.
@@ -674,7 +689,7 @@ preflight() {
   # Package
   if [[ $ACTION == online ]]; then pf OK package 'downloaded during the upgrade'
   elif [[ ! -s $BUNDLE/SHA256SUMS ]]; then
-    pf FAIL package "no package at $BUNDLE" "copy the whole offline/ folder (rsync -a keeps the image links), or on an online host: rancher-upgrade.sh download v$TARGET"
+    pf FAIL package "no package at $BUNDLE" "copy the whole rancher-images/ folder (rsync -a keeps the image links), or on an online host: rancher-upgrade.sh download v$TARGET"
   elif ! command -v python3 >/dev/null; then pf FAIL package 'python3 missing, cannot check' 'install python3'
   else
     rc=0; out=$(package_state 2>&1) || rc=$?
@@ -683,7 +698,7 @@ preflight() {
          [[ -s $BUNDLE/cli.tgz ]] || pf WARN 'rancher CLI' 'package has no cli.tgz; the installed CLI stays' "add it on an online host: rancher-upgrade.sh download v$TARGET, then copy cli.tgz, cli-version.txt, SHA256SUMS";;
       10) miss=$(cd "$BUNDLE" && { awk '{print $2}' SHA256SUMS | sed 's#^\*##; s#^\./##' | while read -r x; do [[ -f $x ]] || echo "$x"; done; } | grep -c . || true)
           if online_available; then pf WARN package "$miss file(s) missing; offline upgrade will download them" 'or copy the missing files from the machine that built the package'
-          else pf FAIL package "$miss file(s) missing and this host has no internet" "copy the missing files, or the whole offline/ folder again; check: rancher-upgrade.sh --verify v$TARGET"; fi;;
+          else pf FAIL package "$miss file(s) missing and this host has no internet" "copy the missing files, or the whole rancher-images/ folder again; check: rancher-upgrade.sh --verify v$TARGET"; fi;;
       *) pf FAIL package "rejected: ${out##*Package rejected: }" "do not use it: copy the package again, or download to a new directory (OFFLINE_ROOT=<dir>); check: rancher-upgrade.sh --verify v$TARGET";;
     esac
   fi
@@ -900,9 +915,10 @@ Usage: rancher-upgrade.sh [online|offline|rollback|download|upload|clean|verify|
   --version        print the script release (YYYY.MM.DD.<seconds since midnight>); every run's log starts with it.
   --verify vX.Y.Z  check the offline package checksums only (no cluster, no network).
   Only download and --verify hash the package; upgrade/upload check files are present.
-Default BUNDLE: ./offline/vVERSION (OFFLINE_ROOT=dir to change). All versions share
-./offline/images via vVERSION/images -> ../images, so each image is stored once.
-Carry the whole offline/ folder (rsync -a / tar keep the relative symlinks).
+Default BUNDLE: /mnt/cephfs/glance/rancher-images/vVERSION when /mnt/cephfs/glance exists, else ./rancher-images/vVERSION
+(OFFLINE_ROOT=dir to change). All versions share
+<OFFLINE_ROOT>/images via vVERSION/images -> ../images, so each image is stored once.
+Carry the whole rancher-images/ folder (rsync -a / tar keep the relative symlinks).
 Download and upload run PARALLEL=10 image copies at once (1-99); re-run resumes.
 No arguments: menu 1 online, 2 offline, 3 rollback, 4 download, 5 upload, 6 clean registry, 7 preflight.
 preflight: read-only; runs every check (commands, controllers, k3s nodes, Rancher pods, version path, Helm, package files,
@@ -957,7 +973,7 @@ available_versions() {
 import pathlib,re,sys
 roots=[pathlib.Path(sys.argv[1])] if sys.argv[1] else []
 cwd=pathlib.Path(sys.argv[2])
-roots += [*cwd.glob('rancher-offline*'), *cwd.glob('offline/v2.*'), *cwd.glob('v2.*')]
+roots += [*cwd.glob('rancher-offline*'), *cwd.glob('rancher-images/v2.*'), *cwd.glob('offline/v2.*'), *cwd.glob('v2.*')]
 for root in roots:
  for chart in root.glob('rancher-*.tgz'):
   m=re.fullmatch(r'rancher-(2\.\d+\.\d+)\.tgz',chart.name)
@@ -1019,9 +1035,14 @@ print("\n".join(vs))')
     else printf '%3d. v%s\n' "$i" "$v"; fi
   done <<< "$versions"
   [[ -n $default ]] || default=1   # list can omit TARGET (latest-only / installed-version filter): first entry
+  local all_hint=
+  if [[ ${ACTION:-} == download ]]; then printf '%3s. all of the above (%d packages, one after the other)\n' a "${#choices[@]}"; all_hint=' or a for all'; fi
   while :; do
-    read -r -p "Choose version number${default:+ [$default]}: " choice || die 'Version selection cancelled.'
+    read -r -p "Choose version number${all_hint}${default:+ [$default]}: " choice || die 'Version selection cancelled.'
     choice=${choice:-$default}
+    if [[ -n $all_hint && $choice =~ ^([Aa]|[Aa][Ll][Ll])$ ]]; then
+      ALL_TARGETS="${choices[*]}"; TARGET=${choices[${#choices[@]}-1]}; echo "Selected all: ${choices[*]}"; return
+    fi
     if [[ "$choice" =~ ^[1-9][0-9]{0,3}$ ]] && (( choice <= ${#choices[@]} )); then
       TARGET=${choices[choice-1]}; echo "Selected Rancher v$TARGET"; return
     fi
@@ -1081,7 +1102,7 @@ main() {
     echo "Latest available Rancher: v$TARGET"
   fi
   validate_version "$TARGET"
-  BUNDLE=${3:-${BUNDLE:-${OFFLINE_ROOT:-$PWD/offline}/v$TARGET}}
+  BUNDLE=${3:-${BUNDLE:-${OFFLINE_ROOT:-$DEFAULT_OFFLINE_ROOT}/v$TARGET}}
   KUBECONFIG=${KUBECONFIG:-/etc/rancher/k3s/k3s.yaml}
   if [[ "$interactive" == yes && ( "$ACTION" == download || "$ACTION" == online ) && $MODE == slim ]]; then
     local m
@@ -1109,6 +1130,7 @@ main() {
   RUN_START=$SECONDS; RUN_START_TS=$(date '+%F %T %Z')
   # Total wall time of this run (prompts included), printed on success and on failure.
   trap 'rc=$?; s=$((SECONDS - RUN_START)); printf "%s v%s %s: total %dm%02ds (%s -> %s)\n" "$ACTION" "$TARGET" "$( ((rc == 0)) && echo finished || echo "STOPPED (exit $rc)" )" $((s / 60)) $((s % 60)) "$RUN_START_TS" "$(date "+%F %T %Z")"' EXIT
+  if [[ $ACTION == download && -n ${ALL_TARGETS:-} ]]; then download_all; return; fi
   case "$ACTION" in online|offline) upgrade;; rollback) rollback;; download) download;; upload) upload;; clean) clean_registry;; verify) verify_package;; preflight) preflight;; esac
 }
 if [[ ${BASH_SOURCE[0]} == "$0" ]]; then main "$@"; fi

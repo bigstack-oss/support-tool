@@ -938,7 +938,7 @@ for t in tests/test-*.py; do python3 "$t"; done
 | 腳本 | 什麼時候用 | 重點 |
 |---|---|---|
 | `rancher-upgrade.sh`（[手冊](rancher-upgrade.md)） | 升級 Rancher（含離線）、升級前檢查、回滾 | `preflight` 唯讀，列 OK／WARN／FAIL 與處理方式，`upgrade` 會先自動跑。離線包預設 slim：只留 cilium、k8s 1.30.12–14 / 1.31.12–14 / 1.32.11–13；升級後各 controller 舊 CLI 改名 `rancher-<舊版本>` |
-| `k3s-upgrade.sh`（[手冊](k3s-upgrade.md)） | 舊 CubeCOS 的 local k3s（例如 v1.26.6）要升級，沒有新韌體可換 | `download` 在連網主機抓各 minor 最新 patch；`upgrade DIR --to 1.29` 在 controller 以 root 一次一台、一級一級升，先做 etcd snapshot、保留舊 binary；結束後把 Rancher 記的期望版本同步成實際版本，消除 UI 警告。多節點路徑尚未在實機驗證 |
+| `k3s-upgrade.sh`（[手冊](k3s-upgrade.md)） | 舊 CubeCOS 的 local k3s（例如 v1.26.6）要升級，沒有新韌體可換 | 不帶參數會出現互動選單（升級／下載／preflight）；`download` 在連網主機抓各 minor 最新 patch；`upgrade DIR --to 1.29` 在 controller 以 root 一次一台、一級一級升，先做 etcd snapshot、保留舊 binary；結束後把 Rancher 記的期望版本同步成實際版本，消除 UI 警告。多節點路徑尚未在實機驗證 |
 | `cancel-k3s-upgrade.sh`（[手冊 9.2](k3s-upgrade.md)） | 有人在 Rancher UI 對 local cluster 按了 Save，`cattle-system` 出現 `k3s-master-plan`／`k3s-worker-plan` 且 job 卡 Pending；或要用 `k3s-upgrade.sh` 前發現這些 plan 存在 | 預設 dry-run，`--apply` 才改；節點版本不一致或有 job 在執行時拒絕。**不會**回復已經升上去的版本 |
 | `fix-appfw-registry-ingress.sh` | App Framework 建立卡在 `harbor: waiting for registry ingress ... to become reachable` | 檢查 ingress LB、Designate 記錄、FIP 與 VIP 回程路由是否非對稱；預設 `--check` 唯讀，`--repair` 才搬 FIP 並更新 DNS。與 `rancher-operation.sh --repo`（下游 containerd mirror）無關 |
 | `cmp-set-admin.sh` | CMP portal 還在用明文或預設的 Keycloak admin，要換成專用帳號並存進 Secret | `bash cmp-set-admin.sh KUBECONFIG [--check]`。已有 Secret `cmp-portal-keycloak-admin` 時**只報告、不改**；`--check` 只列出會切換的 container；否則建立專用 Keycloak admin、存 Secret、更新 deployment。Helm upgrade 可能覆蓋這些設定。可用 `CMP_NAMESPACE`、`KEYCLOAK_NAMESPACE`、`KEYCLOAK_SERVICE`、`KEYCLOAK_PATH` 覆寫 |

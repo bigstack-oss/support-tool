@@ -5,12 +5,14 @@
 # No other script needed. Not tested on a real CubeCOS cluster.
 set -Eeuo pipefail
 umask 077
-RELEASE=2026.12.16.43693   # YYYY.MM.DD.<seconds since local midnight>; set when released
+RELEASE=2026.12.16.50041   # YYYY.MM.DD.<seconds since local midnight>; set when released
 
 die() { echo "ERROR: $*" >&2; exit 1; }
 dur() { printf '%dm%02ds' $(($1 / 60)) $(($1 % 60)); }   # seconds -> 3m07s
 need() { command -v "$1" >/dev/null || die "Required command: $1"; }
 LOG_DIR=${LOG_DIR:-/var/log/kubernetes}
+# Shared CephFS (glance) when mounted, else ./k3s-images; K3S_LADDER_DIR overrides.
+DEFAULT_DIR=${K3S_LADDER_DIR:-$([[ -d /mnt/cephfs/glance ]] && echo /mnt/cephfs/glance/k3s-images || echo ./k3s-images)}
 DATA=${K3S_DATA:-/var/lib/rancher/k3s}
 export KUBECONFIG=${KUBECONFIG:-/etc/rancher/k3s/k3s.yaml}
 SSHO=(-o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-new)
@@ -18,7 +20,7 @@ SSHO=(-o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-new)
 usage() {
   cat <<'HELP'
 Usage:
-  k3s-upgrade.sh download [DIR] [all|MINOR...]  online host: latest patch of each minor into DIR (default ./k3s-ladder)
+  k3s-upgrade.sh download [DIR] [all|MINOR...]  online host: latest patch of each minor into DIR (default /mnt/cephfs/glance/k3s-images)
                                              all = every minor from 1.27 to the newest k3s release; MINOR like 1.27, several allowed
                                              (default: 1.27 1.28 1.29 1.30 1.31 1.32); NO_AIRGAP=yes skips the airgap images
   k3s-upgrade.sh upgrade DIR [--to 1.29] [--dry-run] [--yes]
@@ -26,6 +28,8 @@ Usage:
                                              Steps every control-plane node through each minor above the lowest running one,
                                              up to --to (default: the highest minor in DIR). One node at a time; the next
                                              minor starts only when every node is Ready on the current one.
+  k3s-upgrade.sh preflight [DIR] [--to 1.29]   same as upgrade --dry-run: checks only, nothing changed
+  k3s-upgrade.sh                             on a terminal: menu 1 upgrade, 2 download, 3 preflight; asks directory, minors, target
   k3s-upgrade.sh --version | --help
 Each node step: verify checksums, stop k3s, keep the old binary as <k3s>.<old version>, install the new one, copy the airgap
 images to <data>/agent/images, write <data>/cube-k3s-version, start k3s, wait for Ready + /readyz (K3S_STEP_TIMEOUT=900 s).
@@ -57,7 +61,7 @@ m=sorted({int(c["id"][3:]) for c in json.load(sys.stdin)["data"] if c["id"].star
 print("\n".join("1.%d"%x for x in m))'
 }
 download() {
-  local dir=./k3s-ladder a m latest v tag f ch url all=no
+  local dir=$DEFAULT_DIR a m latest v tag f ch url all=no
   local -a minors=()
   for a in "$@"; do if [[ $a == all ]]; then all=yes; elif [[ $a =~ ^1\.[0-9]+$ ]]; then minors+=("$a"); else dir=$a; fi; done
   need curl; need python3
@@ -178,7 +182,7 @@ upgrade() {
   local to= dry=no yes=${APPLY:-no} a i v cur lo hi name ip minors_have
   local -a orig=("$@")
   local -a steps=() NAMES=() IPS=()
-  DIR=
+  DIR=$DEFAULT_DIR
   while (( $# )); do
     case $1 in
       --to) to=${2:-}; shift 2;;
@@ -188,7 +192,7 @@ upgrade() {
       *) DIR=$1; shift;;
     esac
   done
-  [[ -d $DIR ]] || die 'Give the directory made by download: k3s-upgrade.sh upgrade DIR'
+  [[ -d $DIR ]] || die "No ladder directory $DIR; run download first or give it: k3s-upgrade.sh upgrade DIR"
   DIR=$(cd "$DIR" && pwd)
   [[ $DIR =~ ^/[A-Za-z0-9._/-]+$ ]] || die "Unsafe characters in $DIR"
   [[ -z $to || $to =~ ^1\.[0-9]+$ ]] || die '--to must look like 1.29'
@@ -246,11 +250,60 @@ upgrade() {
   sync_rancher
 }
 
+# No arguments on a terminal: ask what to do, like rancher-upgrade.sh. Sets M_ACTION and M_ARGS for main.
+menu() {
+  local c d t m i
+  local -a have=()
+  M_ARGS=()
+  printf '1. Upgrade k3s (one minor at a time)\n2. Download k3s packages (online host)\n3. Preflight check (read-only, upgrade --dry-run)\n'
+  read -r -p 'Select [1-3]: ' c || die 'Cancelled.'
+  case $c in
+    1|3)
+      M_ACTION=upgrade
+      read -r -p "Package directory [$DEFAULT_DIR]: " d; d=${d:-$DEFAULT_DIR}
+      [[ -d $d ]] || die "No package directory $d; use 2 (download) first, or give the right path."
+      while IFS= read -r m; do have+=("$m"); done < <(ladder "$d")
+      ((${#have[@]})) || die "No k3s versions in $d (use 2 to download)."
+      printf 'Packages in %s:\n' "$d"
+      for i in "${!have[@]}"; do printf '%3d. %s\n' $((i + 1)) "${have[$i]}"; done
+      while :; do
+        read -r -p "Upgrade up to number [${#have[@]}, the highest]: " t; t=${t:-${#have[@]}}
+        [[ $t =~ ^[1-9][0-9]{0,2}$ ]] && (( t <= ${#have[@]} )) && break
+        echo "Enter a number from 1 to ${#have[@]}."
+      done
+      m=${have[t-1]#v}; m=${m%.*}
+      M_ARGS=("$d" --to "$m")
+      if [[ $c == 3 ]]; then M_ARGS+=(--dry-run); fi;;
+    2)
+      M_ACTION=download
+      read -r -p "Download directory [$DEFAULT_DIR]: " d; d=${d:-$DEFAULT_DIR}
+      printf 'Minors:\n1. 1.27 - 1.32 (default)\n2. All, up to the newest k3s release\n3. Choose (e.g. 1.31 1.32)\n'
+      read -r -p 'Select [1]: ' t
+      case ${t:-1} in
+        1) M_ARGS=("$d");;
+        2) M_ARGS=("$d" all);;
+        3) read -r -p 'Minors: ' t; [[ -n $t ]] || die 'No minor given.'
+           for m in $t; do [[ $m =~ ^1\.[0-9]+$ ]] || die "Bad minor: $m (like 1.31)"; done
+           # shellcheck disable=SC2206
+           M_ARGS=("$d" $t);;
+        *) die 'Unknown option.';;
+      esac;;
+    *) die 'Unknown option.';;
+  esac
+}
+
 main() {
   local action=${1:-}; shift || true
+  if [[ -z $action ]]; then
+    [[ -t 0 ]] || { usage; return 1; }
+    menu; action=$M_ACTION; set -- "${M_ARGS[@]}"
+  fi
   case $action in
     --version|version) echo "k3s-upgrade.sh release $RELEASE"; return;;
-    ''|-h|--help|help) usage; return;;
+    -h|--help|help) usage; return;;
+    preflight) action=upgrade; set -- "$@" --dry-run;;
+  esac
+  case $action in
     download) download "$@";;
     upgrade)
       if [[ $(id -u) == 0 ]] && mkdir -p "$LOG_DIR" 2>/dev/null; then

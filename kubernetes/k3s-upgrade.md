@@ -19,9 +19,30 @@ k3s **一次只能升一個 minor，不能跳**。例如 1.26 → 1.29 要經過
 
 ```
 k3s-upgrade.sh download [DIR] [all|MINOR...]
-k3s-upgrade.sh upgrade DIR [--to 1.29] [--dry-run] [--yes]
+k3s-upgrade.sh upgrade [DIR] [--to 1.29] [--dry-run] [--yes]
+k3s-upgrade.sh preflight [DIR] [--to 1.29]     # 等同 upgrade --dry-run，只檢查
+k3s-upgrade.sh                                 # 不帶參數：互動選單
 k3s-upgrade.sh --version | --help
 ```
+
+### 互動選單（比照 rancher-upgrade.sh）
+
+在終端機直接執行 `bash k3s-upgrade.sh`（不帶參數）會出現選單：
+
+```
+1. Upgrade k3s (one minor at a time)
+2. Download k3s packages (online host)
+3. Preflight check (read-only, upgrade --dry-run)
+Select [1-3]:
+```
+
+| 選項 | 之後會問 | 結果 |
+|---|---|---|
+| 1 升級 | 套件目錄（Enter = 預設目錄）→ 列出目錄裡每個 minor 的版本，選要升到第幾個（Enter = 最高） | 跑 `upgrade DIR --to <minor>`，先做 preflight，再問 `Proceed? [y/N]`，回答後自動背景執行 |
+| 2 下載 | 下載目錄 → minor 範圍：1 = 1.27–1.32（預設）、2 = 全部、3 = 自己輸入（例如 `1.31 1.32`） | 跑 `download` |
+| 3 Preflight | 同選項 1 | 只檢查，不改任何東西 |
+
+沒有終端機（pipe、cron）又不帶參數時，只印用法並以非 0 結束，不會等待輸入。帶參數的用法跟以前完全一樣。
 
 | 動作 | 在哪裡跑 | 做什麼 |
 |---|---|---|
@@ -30,18 +51,20 @@ k3s-upgrade.sh --version | --help
 
 ## 3. 準備：下載
 
+`download` 與 `upgrade` 的目錄預設為 `/mnt/cephfs/glance/k3s-images`（該路徑不存在時退回 `./k3s-images`；用 `K3S_LADDER_DIR` 覆寫，或在指令中直接給目錄）。以下範例用 `~/k3s-images` 示範自訂目錄。
+
 ```bash
 # 預設：1.27 1.28 1.29 1.30 1.31 1.32
-bash k3s-upgrade.sh download ~/k3s-ladder
+bash k3s-upgrade.sh download ~/k3s-images
 
 # 指定 minor（可多個）
-bash k3s-upgrade.sh download ~/k3s-ladder 1.27 1.28 1.29
+bash k3s-upgrade.sh download ~/k3s-images 1.27 1.28 1.29
 
 # 從 1.27 一直到官方最新 minor
-bash k3s-upgrade.sh download ~/k3s-ladder all
+bash k3s-upgrade.sh download ~/k3s-images all
 
 # 只要 binary，不抓 airgap 映像
-NO_AIRGAP=yes bash k3s-upgrade.sh download ~/k3s-ladder 1.27 1.28 1.29
+NO_AIRGAP=yes bash k3s-upgrade.sh download ~/k3s-images 1.27 1.28 1.29
 ```
 
 - 每個 minor 抓當下官方 channel 的最新 patch，例如 `v1.27.16+k3s1`、`v1.28.15+k3s1`、`v1.29.15+k3s1`。
@@ -53,7 +76,7 @@ NO_AIRGAP=yes bash k3s-upgrade.sh download ~/k3s-ladder 1.27 1.28 1.29
 把整個資料夾複製到 controller：
 
 ```bash
-scp -r ~/k3s-ladder root@<controller>:/root/
+scp -r ~/k3s-images root@<controller>:/root/
 ```
 
 資料夾路徑只能包含英數字、`.`、`_`、`-`、`/`，否則腳本拒絕執行。
@@ -70,7 +93,7 @@ scp -r ~/k3s-ladder root@<controller>:/root/
 
 ```bash
 cd /root
-D=/root/k3s-ladder
+D=/root/k3s-images
 
 # 先看計畫，什麼都不會改
 bash k3s-upgrade.sh upgrade $D --to 1.29 --dry-run
@@ -86,7 +109,7 @@ bash k3s-upgrade.sh upgrade $D --to 1.29
 每次 `upgrade` 先逐項檢查並印出 `OK` 或 `FAIL`，有任何 FAIL 就停止，不會動任何東西：
 
 ```
-Preflight, k3s ladder from /root/k3s-ladder:
+Preflight, k3s ladder from /root/k3s-images:
   OK    node cc149         v1.26.6+k3s1 Ready
   OK    v1.27.16           checksums match
   OK    v1.28.15           checksums match
@@ -233,7 +256,7 @@ kubectl get nodes -o wide
 
 # 每一級（以 1.27 為例），在該節點上、root
 V=v1.27.16
-cd /root/k3s-ladder/$V
+cd /root/k3s-images/$V
 grep -E ' (k3s|k3s-airgap-images-amd64.tar.zst)$' sha256sum-amd64.txt | sha256sum -c -
 ./k3s --version | head -1
 

@@ -13,6 +13,7 @@
 互動選單的行為：
 
 - 線上升級與下載：從設定的 Rancher chart repository 取得版本，列成編號清單；下載選單只列每個 minor 的最新 patch（2.11.19、2.12.15、2.13.11、2.14.7、2.15.3）。
+- 下載選單（選項 4）的清單最後有 `a. all of the above`：輸入 `a` 會依序下載清單中每個版本（每個版本一個套件目錄，共用映像儲存）。「套件大小」與「映像範圍」只問一次，套用到全部。某個版本失敗不會中斷，其餘繼續，最後列出失敗的版本並以非 0 結束；重跑會續傳。這個選項只出現在下載選單，命令列沒有對應的 `all` 參數。
 - 離線模式：先列本機已有的套件版本。
 - Rollback：列出保留的 Helm 版本。
 - 直接按 Enter 會選 v2.11.16（如果清單裡有）。
@@ -79,17 +80,17 @@ bash rancher-upgrade.sh download v2.11.16 /data/rancher-offline-v2.11.16
 - `ASSET_BASE=https://prime.ribs.rancher.io/rancher`
 - `SOURCE_REGISTRY=registry.rancher.com`
 
-套件目錄結構（預設 `./offline`，用 `OFFLINE_ROOT` 覆寫）：所有版本共用一個資料夾，每個映像只存一份。
+套件目錄結構（預設 `/mnt/cephfs/glance/rancher-images`；該目錄不存在時退回 `./rancher-images`；用 `OFFLINE_ROOT` 覆寫）：所有版本共用一個資料夾，每個映像只存一份。
 
 ```
-offline/
+rancher-images/
   images/                 # 共用儲存：每個映像一個 <repo>_<tag>.tar，所有版本共用
   v2.13.11/  images -> ../images, rancher-2.13.11.tgz, images.tsv, SHA256SUMS, ...
   v2.14.7/   images -> ../images, ...
 ```
 
-- `offline/images` 裡已有的映像，只有在它目前的 SHA-256 與這個版本或其他版本的清單吻合時才會重用，不會重新下載。
-- 搬運時要整個 `offline/` 資料夾一起帶：`rsync -a offline/ host:/root/offline/`，或 `tar -cf offline.tar offline`（相對路徑的符號連結會保留；不要再 gzip，映像層本身已壓縮）。
+- `rancher-images/images` 裡已有的映像，只有在它目前的 SHA-256 與這個版本或其他版本的清單吻合時才會重用，不會重新下載。
+- 搬運時要整個 `rancher-images/` 資料夾一起帶：`rsync -a rancher-images/ host:/root/rancher-images/`，或 `tar -cf rancher-images.tar rancher-images`（相對路徑的符號連結會保留；不要再 gzip，映像層本身已壓縮）。
 - 舊的 `rancher-offline-vX` 資料夾（有實際的 `images/` 目錄）仍可使用。
 
 ### 套件範圍與瘦身選項
@@ -235,7 +236,7 @@ APPLY=yes bash rancher-upgrade.sh offline v2.11.19 /data/rancher-v2.11.19
 - 選用的 `SYSTEM_DEFAULT_REGISTRY` 會覆寫 Helm 設定；沒設就保留既有的值。
 - 請確認所有本機與下游的 mirror 都涵蓋 `docker.io` 與 `registry.rancher.com`，並分別準備下游 registry。
 - **每台 controller 各跑自己的 `registry:2`，資料存在本機磁碟（不共用）**，所以映像要推到每一個 controller IP，不能只推 VIP。
-- `upload`（選單 5）只上傳已驗證的套件，不升級：`bash rancher-upgrade.sh upload v2.15.3`（使用 `./offline/v2.15.3`，用 cubectl 探測 controller），或在沒有 cubectl 的主機上用 `REGISTRY_HOSTS='ip1 ip2 ip3'`。
+- `upload`（選單 5）只上傳已驗證的套件，不升級：`bash rancher-upgrade.sh upload v2.15.3`（使用 `/mnt/cephfs/glance/rancher-images/v2.15.3`，用 cubectl 探測 controller），或在沒有 cubectl 的主機上用 `REGISTRY_HOSTS='ip1 ip2 ip3'`。
 - 腳本只會把映像放進 controller 的 registry；controller 的 localhost 位址對下游節點不是可用的 registry 位址。它不會變更 registry 的認證。
 
 ### registry.rancher.com mirror
