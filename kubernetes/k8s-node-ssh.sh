@@ -6,7 +6,7 @@ set -uo pipefail
 
 usage() {
   cat <<'EOF'
-Usage: bash rancher-node-ssh-with-kubeconfig.sh -f KUBECONFIG [-tls 0|1] [MACHINE] [-- COMMAND...]
+Usage: bash k8s-node-ssh.sh -f KUBECONFIG [-tls 0|1] [MACHINE] [-- COMMAND...]
   -f KUBECONFIG  kubeconfig of the downstream cluster from Rancher (server https://<rancher>/k8s/clusters/<id>)
   -tls 1         verify Rancher's certificate (default); 0 = skip verification
   MACHINE        CAPI machine name; omitted: list the cluster's machines and ask

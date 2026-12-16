@@ -1,15 +1,24 @@
 #!/usr/bin/env python3
 """No network/cluster access. Tests source the script and stub command boundaries."""
-import hashlib, os, pathlib, subprocess, tempfile, unittest
+import hashlib, os, pty, pathlib, subprocess, tempfile, unittest
 SCRIPT=pathlib.Path(__file__).resolve().parents[1]/'rancher-upgrade.sh'
 class MaintenanceTests(unittest.TestCase):
  def run_bash(self, code, **env):
-  return subprocess.run(['bash','-c','source "$SCRIPT"\n'+code],text=True,capture_output=True,env={**os.environ,'SCRIPT':str(SCRIPT),'LOG_DIR':tempfile.mkdtemp(),**env})   # run logs out of /var/log/kubernetes
+  return subprocess.run(['bash','-c','source "$SCRIPT"\n'+code],text=True,capture_output=True,env={**os.environ,'SCRIPT':str(SCRIPT),'LOG_DIR':tempfile.mkdtemp(),'K8S_LATEST':'no','SKIP_ETCD_SNAPSHOT':'yes','DOWNSTREAM_ETCD_SNAPSHOT':'no',**env})   # K8S_LATEST=no: these tests stub python3; the filter has its own test. Run logs out of /var/log/kubernetes
  def test_version_bounds(self):
-  for v in ['v2.11.16','2.11.19','2.12.0','2.13.11','2.14.7','v2.15.3']:
+  for v in ['v2.11.16','2.11.19','2.12.0','2.13.11','2.14.7','v2.15.3','2.15.4','2.16.0','2.20.1']:   # no upper cap
    self.assertEqual(self.run_bash('validate_version "$V"',V=v).returncode,0,v)
-  for v in ['2.11.15','2.15.4','2.16.0','2.12.0-rc1','2.012.1','garbage','999999999999.1.1']:
+  for v in ['2.11.15','2.12.0-rc1','2.012.1','garbage','999999999999.1.1']:
    self.assertNotEqual(self.run_bash('validate_version "$V"',V=v).returncode,0,v)
+ def test_newer_than_tested_only_warns(self):
+  r=self.run_bash('validate_version 2.16.1'); self.assertEqual(r.returncode,0); self.assertIn('NOTE: v2.16.1 is newer',r.stderr)
+  self.assertNotIn('NOTE',self.run_bash('validate_version 2.15.3').stderr)
+ def test_latest_version(self):
+  r=self.run_bash('available_versions() { printf "2.11.19\\n2.16.2\\n2.16.10\\n2.12.15\\n2.10.9\\n2.17.0-rc1\\n"; }; latest_version')
+  self.assertEqual(r.stdout.strip(),'2.16.10')                        # numeric compare, no pre-release, no <2.11.16
+  r=self.run_bash('available_versions() { :; }; latest_version'); self.assertEqual(r.stdout.strip(),'')
+  r=self.run_bash('latest_version() { echo 2.16.10; }; validate_version() { echo "V=$1"; }; start_log() { :; }; download() { echo "T=$TARGET"; }; main download latest')
+  self.assertIn('T=2.16.10',r.stdout)
  def test_controllers(self):
   r=self.run_bash("cubectl() { [[ \"$*\" == 'node list -r control' ]] || return 9; printf 'cc141,10.32.10.141,control-converged\\ncc142,10.32.10.142,control-converged\\ncc143,10.32.10.143,control-converged\\n'; }; controllers; [[ ${#NODES[@]} == 3 && ${NODES[2]} == 10.32.10.143 ]]")
   self.assertEqual(r.returncode,0,r.stderr)
@@ -70,6 +79,144 @@ class MaintenanceTests(unittest.TestCase):
   self.assertNotIn('v2.12.0',r.stdout); self.assertNotIn('v2.11.16',r.stdout); self.assertIn('v2.13.11',r.stdout)
   r=self.run_bash('ACTION=offline; '+code)                       # other menus keep every version
   self.assertIn('v2.12.0',r.stdout)
+ def test_menu_marks_online_unavailable(self):
+  m,sl=pty.openpty(); os.write(m,b'1\n')   # menu needs a TTY on stdin
+  r=subprocess.run(['bash',str(SCRIPT)],stdin=sl,text=True,capture_output=True,env={**os.environ,'LOG_DIR':tempfile.mkdtemp(),'CHART_REPO':'http://127.0.0.1:9'})
+  self.assertIn('1. Online upgrade (not available)',r.stdout); self.assertNotEqual(r.returncode,0)
+  self.assertIn('Online upgrade not available',r.stderr)
+  self.assertEqual(self.run_bash('curl() { return 0; }; CHART_REPO=x; online_available').returncode,0)
+ def clean_fixture(self,tmp):
+  r=pathlib.Path(tmp)/'docker/registry/v2/repositories'
+  for repo,tags in {'rancher/k3s-upgrade':['v1.31.7-k3s1','v1.32.13-k3s1','v1.33.13-k3s2'],'rancher/hardened-kubernetes':['v1.32.5-rke2r1-build2025'],'rancher/kubectl':['v1.32.2'],'rancher/rancher':['v2.12.15']}.items():
+   for t in tags: (r/repo/'_manifests/tags'/t/'current').mkdir(parents=True)
+  return r
+ STUBS='k() { case "$*" in "get pods -A"*) echo localhost:5080/rancher/k3s-upgrade:v1.32.13-k3s1;; *) return 1;; esac; }; docker() { echo "docker $*" >> "$DLOG"; case "$1" in ps) echo registry;; inspect) echo registry:2;; esac; }; '
+ def test_clean_registry(self):
+  with tempfile.TemporaryDirectory() as tmp:
+   r=self.clean_fixture(tmp); log=pathlib.Path(tmp)/'dlog'
+   env=dict(REGISTRY_DIR=tmp,K8S_KEEP_MIN='1.33',DLOG=str(log))
+   out=self.run_bash(self.STUBS+'clean_registry',**env)                  # dry run: nothing removed, nothing stopped
+   self.assertEqual(out.returncode,0,out.stderr); self.assertIn('Dry run',out.stdout); self.assertIn('2 tag(s) to remove',out.stdout)
+   self.assertIn('in use, kept: rancher/k3s-upgrade',out.stdout); self.assertFalse(log.exists())
+   self.assertTrue((r/'rancher/k3s-upgrade/_manifests/tags/v1.31.7-k3s1').exists())
+   out=self.run_bash(self.STUBS+'clean_registry',APPLY='yes',**env)
+   self.assertEqual(out.returncode,0,out.stderr)
+   gone=['rancher/k3s-upgrade/_manifests/tags/v1.31.7-k3s1','rancher/hardened-kubernetes/_manifests/tags/v1.32.5-rke2r1-build2025']
+   kept=['rancher/k3s-upgrade/_manifests/tags/v1.32.13-k3s1','rancher/k3s-upgrade/_manifests/tags/v1.33.13-k3s2','rancher/kubectl/_manifests/tags/v1.32.2','rancher/rancher/_manifests/tags/v2.12.15']
+   for g in gone: self.assertFalse((r/g).exists(),g)
+   for g in kept: self.assertTrue((r/g).exists(),g)
+   calls=log.read_text().splitlines()
+   self.assertEqual([c.split()[1] for c in calls if c.startswith('docker ')][-3:],['stop','run','start'])
+   self.assertIn('garbage-collect --delete-untagged',' '.join(calls))
+  self.assertNotEqual(self.run_bash('K8S_KEEP_MIN=abc; REGISTRY_DIR=/nonexistent; clean_registry').returncode,0)
+ def test_k8s_latest_only(self):
+  imgs=['rancher/rancher:v2.13.11','rancher/kubectl:v1.32.2','rancher/hardened-kubernetes:v1.32.13-rke2r1-build2','rancher/hardened-kubernetes:v1.32.11-rke2r3-build1',
+   'rancher/hardened-kubernetes:v1.33.13-rke2r1-build1','rancher/hardened-kubernetes:v1.33.13-rke2r2-build2','rancher/hardened-kubernetes:v1.33.12-rke2r2-build0',
+   'rancher/rke2-runtime:v1.33.13-rke2r1','rancher/rke2-runtime:v1.33.12-rke2r2','rancher/k3s-upgrade:v1.33.13-k3s2','rancher/k3s-upgrade:v1.33.7-k3s3','rancher/k3s-upgrade:v1.34.1-k3s1']
+  with tempfile.TemporaryDirectory() as tmp:
+   f=pathlib.Path(tmp)/'sel'; f.write_text('\n'.join(imgs)+'\n')
+   out=self.run_bash('latest_k8s_only "$F"',F=str(f)).stdout.split()
+  self.assertEqual(out,['rancher/rancher:v2.13.11','rancher/kubectl:v1.32.2','rancher/hardened-kubernetes:v1.32.13-rke2r1-build2',
+   'rancher/hardened-kubernetes:v1.33.13-rke2r2-build2','rancher/rke2-runtime:v1.33.13-rke2r1','rancher/k3s-upgrade:v1.33.13-k3s2','rancher/k3s-upgrade:v1.34.1-k3s1'])
+ def test_drop_canal_calico(self):
+  out=self.run_bash("printf '%s\\n' rancher/rancher:v2.13.11 rancher/calico-cni:v3.29.3-rancher1 rancher/hardened-calico:v3.29.3-build1 rancher/mirrored-calico-ctl:v3.29.3 rancher/hardened-flannel:v0.26 rancher/mirrored-flannel-flannel:v0.26 rancher/flannel-cni:v1 rancher/mirrored-cilium-cilium:v1.17 rancher/hardened-cilium-cni:v1 | drop_canal_calico").stdout.split()
+  self.assertEqual(out,['rancher/rancher:v2.13.11','rancher/mirrored-cilium-cilium:v1.17','rancher/hardened-cilium-cni:v1'])
+  self.assertEqual(self.run_bash("printf 'rancher/calico-cni:v1\\n' | drop_canal_calico").returncode,0)   # all-calico input must not fail under set -e
+ def test_slim_is_default_and_full_flag(self):
+  probe='download() { echo "MODE=$MODE LATEST=${K8S_LATEST:-} CAL=${SKIP_CALICO:-}"; }; main download %s v2.13.0'
+  self.assertIn('MODE=slim LATEST=yes CAL=yes',self.run_bash(probe%'',K8S_LATEST='',SKIP_CALICO='').stdout)
+  self.assertIn('MODE=full LATEST= CAL=',self.run_bash(probe%'--full',K8S_LATEST='',SKIP_CALICO='').stdout)
+  self.assertIn('MODE=slim LATEST=yes CAL=no',self.run_bash(probe%'',K8S_LATEST='',SKIP_CALICO='no').stdout)   # env still overrides its half
+  self.assertIn('MODE=full',self.run_bash('download() { echo "MODE=$MODE"; }; main --full download v2.13.0').stdout)   # flag position is free
+ def test_bundle_mode_mismatch_refused(self):
+  with tempfile.TemporaryDirectory() as tmp:
+   p=pathlib.Path(tmp); self.bundle(p)
+   code='need() { :; }; fetch() { :; }; ACTION=${ACTION:-download}; TARGET=2.11.16; SCOPE=openstack; download'
+   self.assertEqual(self.run_bash(code,BUNDLE=tmp,MODE='full').returncode,0)      # no mode.txt = legacy = full
+   (p/'mode.txt').write_text('slim\n')
+   r=self.run_bash(code,BUNDLE=tmp,MODE='full'); self.assertNotEqual(r.returncode,0); self.assertIn('is a slim package',r.stderr)
+   self.assertEqual(self.run_bash(code,BUNDLE=tmp,MODE='slim').returncode,0)
+   self.assertEqual(self.run_bash('ACTION=online; '+code,BUNDLE=tmp,MODE='full').returncode,0)   # online/offline use the bundle as recorded
+ def test_wait_jobs_does_not_wait_for_log_tee(self):
+  r=subprocess.run(['bash','-c','source "$SCRIPT"; exec > >(tee -a /dev/null); sleep 0.3 & sleep 0.3 & wait_jobs; echo REACHED >&2'],text=True,capture_output=True,timeout=20,env={**os.environ,'SCRIPT':str(SCRIPT)})
+  self.assertIn('REACHED',r.stderr)   # with a bare `wait` this hangs on bash 5.1
+ def test_etcd_snapshot_before_upgrade(self):
+  ok='k3s() { case "$1 $2" in "etcd-snapshot save") echo "$4" > "$NF"; echo "Snapshot $4-cube saved." ;; "etcd-snapshot ls") echo "${SNAPLS:-$(cat "$NF")-cube-1796 file:///x 1 2026}" ;; esac; }; CURRENT=2.12.15; TARGET=2.13.12; '
+  r=self.run_bash(ok+'etcd_snapshot; echo "S=$ETCD_SNAPSHOT"',SNAPLS='x',SKIP_ETCD_SNAPSHOT='no',NF=tempfile.mktemp())            # listed name must start with --name
+  self.assertNotEqual(r.returncode,0); self.assertIn('not listed after save',r.stderr)
+  r=self.run_bash(ok+'etcd_snapshot; echo "S=$ETCD_SNAPSHOT"',SKIP_ETCD_SNAPSHOT='no',NF=tempfile.mktemp())
+  self.assertEqual(r.returncode,0,r.stderr); self.assertIn('S=pre-rancher-2.12.15-to-2.13.12-',r.stdout)
+  r=self.run_bash('k3s() { return 1; }; CURRENT=2.12.15; TARGET=2.13.12; etcd_snapshot',SKIP_ETCD_SNAPSHOT='no')   # save fails: stop
+  self.assertNotEqual(r.returncode,0); self.assertIn('upgrade not started',r.stderr)
+  r=self.run_bash('k3s() { echo SHOULD-NOT-RUN; }; SKIP_ETCD_SNAPSHOT=yes; etcd_snapshot')
+  self.assertEqual(r.returncode,0); self.assertNotIn('SHOULD-NOT-RUN',r.stdout); self.assertIn('no etcd snapshot taken',r.stderr)
+  src=open(SCRIPT).read(); up=src[src.index('\nupgrade() {'):]
+  self.assertLess(up.index('etcd_snapshot;'),up.index('h upgrade rancher'))                           # snapshot precedes the Helm change
+  self.assertLess(up.index('confirm_apply'),up.index('etcd_snapshot;'))                               # but only after the operator confirmed
+ DS_STUB=r"""k() { echo "k $*" >> "$KLOG"
+ case "$*" in
+  "get clusters.provisioning.cattle.io -n fleet-default -o json") echo '{"items":[{"metadata":{"name":"a"},"status":{"clusterName":"c-a"},"spec":{"rkeConfig":{}}},{"metadata":{"name":"b"},"status":{"clusterName":"c-b"},"spec":{"rkeConfig":{}}},{"metadata":{"name":"ext"},"status":{},"spec":{}}]}' ;;
+  "get clusters.management.cattle.io/c-a -o json") echo '{"status":{"conditions":[{"type":"Ready","status":"True"},{"type":"Connected","status":"True"}]}}' ;;
+  "get clusters.management.cattle.io/c-b -o json") echo "{\"status\":{\"conditions\":[{\"type\":\"Ready\",\"status\":\"${BREADY:-True}\"},{\"type\":\"Connected\",\"status\":\"True\"}]}}" ;;
+  "get clusters.provisioning.cattle.io -n fleet-default "?" -o json") echo '{"spec":{"rkeConfig":{"etcdSnapshotCreate":{"generation":4}}}}' ;;
+  patch*) [[ ${REFUSE:-} == 1 ]] && return 1; : ;;
+  "get machines.cluster.x-k8s.io"*) python3 -c "import json,os; print(json.dumps({'items':[{}]*int(os.environ.get('NETCD','1'))}))" ;;
+  "get etcdsnapshots.rke.cattle.io"*) [[ ${NOSNAP:-} == 1 ]] && return 0; cl=${*: -3:1}; cl=${cl##*=}
+     python3 -c "
+import json,os,sys
+cl=sys.argv[1]; loc=os.environ.get('LOC','file:///var/lib/rancher/rke2/server/db/snapshots/snap-'+cl+'-%d')
+n=int(os.environ.get('NSNAP','1'))
+print(json.dumps({'items':[{'metadata':{'name':'snap-%s-%d'%(cl,i),'creationTimestamp':'2999-01-01T00:00:00Z','labels':{'rke.cattle.io/node-name':'node-%s-%d'%(cl,i)}},'snapshotFile':{'location':(loc%i if '%d' in loc else loc)}} for i in range(n)]}))" "$cl" ;;
+ esac; }
+copy_snapshot() { echo "COPY $*" >> "$KLOG"; [[ ${COPYFAIL:-} == 1 ]] && return 1; return 0; }
+"""
+ def ds(self,env,code='downstream_etcd_snapshot; echo "R=$DOWNSTREAM_SNAPSHOT_REPORT"'):
+  with tempfile.TemporaryDirectory() as tmp:
+   log=pathlib.Path(tmp)/'klog'
+   r=self.run_bash(self.DS_STUB+code,**{**dict(KLOG=str(log),SNAPSHOT_POLL='0',SNAPSHOT_WAIT='1',ETCD_BACKUP_DIR=tmp+'/bk',DOWNSTREAM_ETCD_SNAPSHOT='yes'),**env})
+   return r,(log.read_text() if log.exists() else '')
+ def test_downstream_snapshot_copies_to_backup_dir(self):
+  r,calls=self.ds({})
+  self.assertEqual(r.returncode,0,r.stderr); self.assertNotIn('NOTICE',r.stderr)
+  self.assertEqual(calls.count('patch'),2); self.assertIn('"generation":5',calls)                 # generation+1 for a and b only, not the non-RKE "ext"
+  import re; copies=re.findall(r'COPY a (\S+) (\S+) (\S+)',calls)
+  self.assertEqual(copies[0][0],'node-a-0'); self.assertEqual(copies[0][1],'/var/lib/rancher/rke2/server/db/snapshots/snap-a-0')
+  self.assertRegex(copies[0][2],r'/bk/a/\d{8}-\d{6}$')                                            # <ETCD_BACKUP_DIR>/<cluster>/<stamp>
+  self.assertIn('COPY b ',calls); self.assertIn('a: snap-a-0 (node-a-0)',r.stdout)
+  r,calls=self.ds({'LOC':'s3://bucket/x'}); self.assertNotIn('COPY',calls)                          # S3 is already off the node
+  r,calls=self.ds({'NSNAP':'2','NETCD':'2'}); self.assertEqual(calls.count('COPY a '),2); self.assertNotIn('only',r.stderr)   # one per etcd node
+  src=open(SCRIPT).read(); self.assertIn('ETCD_BACKUP_DIR:-/mnt/cephfs/k8s',src)                    # default location
+ def test_downstream_snapshot_never_stops_the_upgrade(self):
+  r,calls=self.ds({'BREADY':'False'})                                                              # unhealthy: skipped, rest still done
+  self.assertEqual(r.returncode,0,r.stderr); self.assertEqual(calls.count('patch'),1); self.assertNotIn('COPY b',calls)
+  self.assertIn('b: not Ready/Connected',r.stderr); self.assertIn('SAVE THE LOGS',r.stderr); self.assertIn('NOTICE',r.stderr)
+  r,calls=self.ds({'NOSNAP':'1'})                                                                  # no snapshot appears
+  self.assertEqual(r.returncode,0); self.assertIn('no new etcd snapshot within 1s',r.stderr); self.assertIn('SAVE THE LOGS',r.stderr)
+  r,calls=self.ds({'REFUSE':'1'})                                                                  # Rancher refuses the patch
+  self.assertEqual(r.returncode,0); self.assertIn('refused the snapshot request',r.stderr); self.assertNotIn('COPY',calls)
+  r,calls=self.ds({'COPYFAIL':'1'})                                                                # snapshot exists, copy failed
+  self.assertEqual(r.returncode,0); self.assertIn('but the copy to',r.stderr); self.assertIn('SAVE THE LOGS',r.stderr)
+  r,calls=self.ds({'NSNAP':'1','NETCD':'2'})                                                       # 1 of 2 etcd nodes
+  self.assertEqual(r.returncode,0); self.assertIn('only 1 of 2 etcd node',r.stderr)
+  r,calls=self.ds({'DOWNSTREAM_ETCD_SNAPSHOT':'no'}); self.assertEqual(r.returncode,0); self.assertEqual(calls,'')
+  r,calls=self.ds({'DOWNSTREAM_ETCD_SNAPSHOT':'maybe'}); self.assertNotEqual(r.returncode,0)       # bad value is a usage error
+  src=open(SCRIPT).read(); up=src[src.index('\nupgrade() {'):]
+  self.assertLess(up.index('etcd_snapshot;'),up.index('downstream_etcd_snapshot;'))                # local first
+  self.assertLess(up.index('downstream_etcd_snapshot;'),up.index('h upgrade rancher'))             # both before the Helm change
+  self.assertIn('snapshot_reminder',up[up.index('Rancher v$TARGET ready')-200:up.index('Rancher v$TARGET ready')])   # repeated at the end
+ def test_copy_snapshot_streams_and_verifies(self):
+  with tempfile.TemporaryDirectory() as tmp:
+   ro=pathlib.Path(tmp)/'ro.sh'
+   ro.write_text("#!/bin/bash\n# fake rancher-operation.sh --connect CLUSTER MACHINE -- sudo (stat -c %s|cat) FILE\n[[ $1 == --connect && -n $NODE_CMD && -n $CONNECT_QUIET ]] || exit 9\nshift 3; [[ $1 == -- ]] && shift; shift\ncase $1 in stat) echo ${FAKE_SIZE:-9};; cat) printf 'snapshot!';; esac\n")
+   dest=pathlib.Path(tmp)/'out/c/t'
+   run=lambda **e: self.run_bash('copy_snapshot c-1 m-1 /var/lib/rancher/rke2/server/db/snapshots/s1 "$D"',RANCHER_OPERATION=str(ro),D=str(dest),**e)
+   self.assertEqual(run().returncode,0)
+   self.assertEqual((dest/'s1').read_text(),'snapshot!'); self.assertFalse((dest/'s1.part').exists())
+   (dest/'s1').unlink()
+   self.assertNotEqual(run(FAKE_SIZE='99').returncode,0)                                           # size on the node differs: not kept
+   self.assertFalse((dest/'s1').exists()); self.assertFalse((dest/'s1.part').exists())
+   self.assertNotEqual(self.run_bash('copy_snapshot c m "/x; rm -rf /" "$D"',RANCHER_OPERATION=str(ro),D=str(dest)).returncode,0)   # no shell metacharacters from CR fields
+   self.assertNotEqual(self.run_bash('copy_snapshot "C X" m /x/y "$D"',RANCHER_OPERATION=str(ro),D=str(dest)).returncode,0)
  def test_existing_package_gets_cli(self):
   with tempfile.TemporaryDirectory() as tmp:
    p=pathlib.Path(tmp); self.bundle(p)
@@ -272,13 +419,42 @@ rollback
    restore['spec']['backupFilename']='wrong.tar.gz'
    r=self.run_bash(code,RECOVERY_DIR=tmp,RESTORE_JSON=json.dumps(restore))
    self.assertNotEqual(r.returncode,0); self.assertNotIn('ROLLED_BACK',r.stdout)
+ def test_offline_menu_shows_installed_and_hides_it(self):
+  av='available_versions() { printf "2.11.19\\n2.12.16\\n2.13.12\\n2.14.8\\n2.15.4\\n"; }; '
+  r=self.run_bash(av+'ACTION=offline; current_release() { CURRENT=2.11.19; }; TARGET=2.11.16; choose_version <<< 1; echo "T=$TARGET"')
+  self.assertEqual(r.returncode,0,r.stderr)
+  self.assertIn('Installed Rancher: v2.11.19',r.stdout); self.assertIn('Only the next step is listed: a newer v2.11.x or v2.12.x',r.stdout)
+  self.assertNotIn('v2.11.19\n',r.stdout.split('Available')[1])                      # installed version not offered
+  self.assertIn('v2.12.16',r.stdout)
+  for v in ('v2.13.12','v2.14.8','v2.15.4'): self.assertNotIn(v,r.stdout)             # one step at a time: next minor only
+  self.assertIn('T=2.12.16',r.stdout)
+  r=self.run_bash(av+'ACTION=offline; current_release() { CURRENT=2.13.12; }; TARGET=2.11.16; choose_version <<< 1')
+  self.assertNotIn('v2.12.16',r.stdout); self.assertNotIn('v2.13.12\n',r.stdout.split('Available')[1]); self.assertIn('v2.14.8',r.stdout); self.assertNotIn('v2.15.4',r.stdout)   # older hidden, next minor only
+  r=self.run_bash(av.replace('2.15.4','2.13.15')+'ACTION=offline; current_release() { CURRENT=2.13.12; }; TARGET=2.11.16; choose_version <<< 1')
+  self.assertIn('v2.13.15',r.stdout); self.assertIn('v2.14.8',r.stdout)               # newer patch of this minor is also one step
+  r=self.run_bash(av+'ACTION=offline; current_release() { return 1; }; TARGET=2.11.16; choose_version <<< 1')     # cannot read installed: unfiltered
+  self.assertNotIn('Installed Rancher',r.stdout); self.assertIn('v2.11.19',r.stdout)
+ def test_online_menu_latest_patch_and_reachable_minors(self):
+  av='available_versions() { printf "2.11.16\\n2.11.19\\n2.12.1\\n2.12.16\\n2.13.12\\n2.13.2\\n2.14.8\\n2.15.4\\n"; }; '
+  r=self.run_bash(av+'ACTION=online; current_release() { CURRENT=2.11.6; }; TARGET=2.11.16; choose_version <<< ""; echo "T=$TARGET"')
+  self.assertEqual(r.returncode,0,r.stderr)
+  self.assertIn('v2.11.19',r.stdout); self.assertIn('v2.12.16',r.stdout)               # latest 2.11 + next minor
+  for gone in ('v2.11.16','v2.12.1 ','v2.13','v2.15.4'): self.assertNotIn(gone,r.stdout,gone)
+  self.assertIn('T=2.11.19',r.stdout)                                                   # first entry is the default
+  r=self.run_bash(av+'ACTION=online; current_release() { CURRENT=2.11.19; }; TARGET=2.11.16; choose_version <<< ""; echo "T=$TARGET"')
+  self.assertIn('T=2.12.16',r.stdout); self.assertNotIn('v2.11',r.stdout.split('Available')[1])   # already latest 2.11: only next minor
+  r=self.run_bash(av+'ACTION=online; current_release() { return 1; }; TARGET=2.11.16; choose_version <<< 1')   # cannot read installed: latest per minor
+  self.assertIn('v2.15.4',r.stdout); self.assertNotIn('v2.13.2',r.stdout)
+  r=self.run_bash(av+'ACTION=online; current_release() { CURRENT=2.15.4; }; TARGET=2.11.16; choose_version <<< ""')
+  self.assertNotEqual(r.returncode,0); self.assertIn('No available versions',r.stderr)
  def test_numbered_version_selection(self):
   code="available_versions() { printf '2.15.3\\n2.11.16\\n2.11.19\\n2.15.4\\n2.11.15\\n2.11.19\\n'; }; TARGET=2.11.16; choose_version <<< 2; echo TARGET=$TARGET"
   r=self.run_bash(code)
   self.assertEqual(r.returncode,0,r.stderr)
   self.assertIn('v2.11.16 (default)',r.stdout)
   self.assertIn('TARGET=2.11.19',r.stdout)
-  self.assertNotIn('v2.15.4',r.stdout)
+  self.assertIn('v2.15.4',r.stdout)          # no upper cap
+  self.assertNotIn('v2.11.15',r.stdout)      # below the 2.11.16 floor, still hidden
  def test_default_version_selection(self):
   r=self.run_bash("available_versions() { printf '2.11.16\\n2.15.3\\n'; }; TARGET=2.11.16; choose_version <<< ''; echo TARGET=$TARGET")
   self.assertEqual(r.returncode,0,r.stderr); self.assertIn('TARGET=2.11.16',r.stdout)

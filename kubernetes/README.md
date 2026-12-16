@@ -1,8 +1,8 @@
 # Rancher 下游 RKE2 叢集工具
 
-`kubernetes/` 下用來在 CubeCOS 上建立（第一步：`create-k8s.sh`）、追蹤、排查下游 RKE2 cluster（OpenStack node driver）與離線補 image 的腳本。內容整理自 2026-11 離線站點與實驗環境的處理經驗。
+`kubernetes/` 下的腳本，涵蓋三件事：**建立與排查下游 RKE2 cluster**（OpenStack node driver）、**離線補 image**、**Rancher 與 local k3s 的升級維護**。內容整理自 2026-11 離線站點與 2026-12 升級作業的處理經驗。
 
-本文件涵蓋 5 支工具：`create-k8s.sh`、`rke2-generator.sh`、`rancher-operation.sh`、`k8s-status.sh`、`rancher-node-ssh-with-kubeconfig.sh`。Rancher 升級相關腳本見[第 8 節](#8-rancher-升級與其他腳本待驗證後補充)，驗證後再補充。
+共 11 支腳本。**不知道用哪一支，先看[第 1 節](#1-一覽)的「依情境選腳本」**；每支的詳細手冊見表中連結。
 
 ## 目錄
 
@@ -13,23 +13,56 @@
 5. [常見訊息對照](#5-常見訊息對照)
 6. [常用一行](#6-常用一行)
 7. [測試](#7-測試)
-8. [Rancher 升級與其他腳本（待驗證後補充）](#8-rancher-升級與其他腳本待驗證後補充)
+8. [升級與維護腳本](#8-升級與維護腳本)
 
 ## 1. 一覽
 
-| 腳本 | 在哪裡跑 | 什麼時候用 | 會改東西嗎 |
+### 依情境選腳本
+
+| 我現在要… | 用這支 | 手冊 |
+|---|---|---|
+| 下游 cluster 的追進度、除錯、mirror、離線 image、SSH（整組功能） | `rancher-operation.sh` | [rancher-operation.md](rancher-operation.md) |
+| 在 CubeCOS 上**建一個新的下游 RKE2 cluster** | `create-k8s.sh`（`--dry-run` 先驗證） | [create-k8s.md](create-k8s.md) |
+| 只要產生 Rancher UI 要貼的設定，不自動建 | `rke2-generator.sh` | 第 3 節 |
+| cluster 建立中，**看進度、看錯誤** | `rancher-operation.sh --watch` | 第 3 節 |
+| cluster 卡住，**一次看清楚為什麼** | `rancher-operation.sh --debug`，再 `--fix`（離線站點 machine-provision image 缺） | 第 3 節 |
+| 在 UI 改了 machine pool，**舊設定還在重建機器** | `rancher-operation.sh --cleanup` | 第 4 節場景 2 |
+| 下游 cluster 的 **registry mirror** 要查／改／清 | `rancher-operation.sh --repo` | 第 4 節場景 6、7 |
+| 離線站點**缺 image**，要從外面帶進來 | `k8s-status.sh --missing`（或自備清單）→ `--download` → `--upload`；上傳前後用 `--verify` 確認 | 第 2.2 節 |
+| 要 **SSH 進下游 VM**（有 controller 權限） | `rancher-operation.sh --connect` | 第 3 節 |
+| 要 SSH 進下游 VM，但**只有 Rancher 下載的 kubeconfig**（沒有 controller） | `k8s-node-ssh.sh` | [k8s-node-ssh.md](k8s-node-ssh.md) |
+| **同一個指令／腳本**要在多台節點跑 | `rancher-operation.sh --node-cmd` | 第 4 節場景 12 |
+| VM 已開機，**RKE2 卡在哪**；連不連得外網；image 拉不到 | `k8s-status.sh`（`--watch`、`--net`、`--missing`、`--retry`） | [k8s-status.md](k8s-status.md) |
+| rke2-server 一直重啟、`failed to reconcile with local datastore` | `k8s-status.sh --retry-hard` | [k8s-status.md](k8s-status.md) |
+| etcd 資料毀損，要退回 snapshot | `k8s-status.sh --revert` | [k8s-status.md](k8s-status.md) |
+| App Framework 建立卡在 `harbor: waiting for registry ingress … reachable` | `fix-appfw-registry-ingress.sh`（先 `--check`） | 第 8 節 |
+| **升級 Rancher**（含離線）、升級前檢查、回滾 | `rancher-upgrade.sh`（先 `preflight`） | [rancher-upgrade.md](rancher-upgrade.md) |
+| **升級 local k3s**（Rancher／CubeCOS 所在叢集），要逐級升 | `k3s-upgrade.sh` | [k3s-upgrade.md](k3s-upgrade.md) |
+| 在 Rancher UI 對 local cluster 按了 Save 之後，k3s 被排了升級計畫，要**取消** | `cancel-k3s-upgrade.sh` | [k3s-upgrade.md](k3s-upgrade.md) 9.2 |
+| 重設 CMP portal 的 Keycloak admin 帳密 | `cmp-set-admin.sh`（先 `--check`） | 第 8 節 |
+
+### 全部腳本
+
+| 腳本 | 在哪裡跑 | 什麼時候用（一句話） | 會改東西嗎 |
 |---|---|---|---|
-| `create-k8s.sh` | CubeCOS controller | 一次問完（名稱、project、網路、image、pool、版本），直接在 Rancher 建好下游 RKE2 cluster；`--dry-run` 只驗證不建 | 會（project_create、rke2-generator、Rancher 物件，先詢問） |
-| `rke2-generator.sh` | CubeCOS controller | 要建一個新的下游 RKE2 cluster，產生 Rancher UI 要貼的設定 | 會（OpenStack role、flavor） |
-| `rancher-operation.sh --watch` | CubeCOS controller | cluster 建立中，想看進度與錯誤 | 不會 |
-| `rancher-operation.sh --cleanup` | CubeCOS controller | 在 UI 修正 machine pool 後，清掉還在用舊設定的 MachineSet | 會（刪 MachineSet，先詢問） |
+| `create-k8s.sh` | CubeCOS controller | 一次問完（名稱、project、網路、image、pool、版本），直接建好下游 RKE2 cluster；`--dry-run` 只驗證不建 | 會（project_create、rke2-generator、Rancher 物件，先詢問） |
+| `rke2-generator.sh` | CubeCOS controller | 產生 Rancher UI 要貼的設定與 Additional Manifest；`create-k8s.sh` 內部也會呼叫 | 會（OpenStack role、flavor） |
+| `rancher-operation.sh --watch` | CubeCOS controller | cluster 建立中，看進度與錯誤 | 不會 |
+| `rancher-operation.sh --debug` | CubeCOS controller | 一次快照：為什麼卡住（Ready 訊息、machine、provision job 與 image 拉取錯誤） | 不會 |
+| `rancher-operation.sh --fix` | CubeCOS controller | 離線站點 machine-provision pod 卡 ImagePullBackOff：檢查各 controller registry、改 `machine-provision-image`、刪卡住的 machine 重建 | 會（每步先問，`--yes` 略過） |
+| `rancher-operation.sh --cleanup` | CubeCOS controller | 在 UI 修正 machine pool 後，清掉還在用舊設定的 MachineSet 與卡住的 helm-operation pod | 會（先詢問） |
 | `rancher-operation.sh --repo` | CubeCOS controller | 下游 cluster 的 registry mirror：查看、設定、清除 | `update` / `reset` 會 |
-| `rancher-operation.sh --download` / `--upload` | 有網路的主機 / 離線 controller | 缺 image，要從外面帶進離線站點 | `--upload` 會（推進 registry） |
+| `rancher-operation.sh --download` / `--upload` | 有網路的主機 / 離線 controller | 缺 image，要從外面帶進離線站點 | `--upload` 會（推進各 controller registry） |
 | `rancher-operation.sh --verify` | 離線 controller | 建 cluster 前，確認清單上的 image 都已在 VIP registry | 不會 |
-| `rancher-operation.sh --connect` | CubeCOS controller | 要 SSH 進下游 cluster 的 VM（自動取金鑰、FIP、sshUser） | 不會（金鑰存到 `/tmp/rancher-keys-<uid>`） |
+| `rancher-operation.sh --connect` | CubeCOS controller | SSH 進下游 VM（自動取金鑰、FIP、sshUser） | 不會（金鑰存到 `/tmp/rancher-keys-<uid>`） |
 | `rancher-operation.sh --node-cmd` | CubeCOS controller | 同一個指令或本機腳本要在多台（或全部）節點跑 | 視指令而定（先確認） |
-| `rancher-node-ssh-with-kubeconfig.sh -f KUBECONFIG [-tls 0] [MACHINE] [-- CMD]` | 工作站（Mac / Linux），只需 kubectl | 沒有 controller 權限，只有 Rancher 下載的 cluster kubeconfig，要 SSH 進下游 VM；連 Rancher 給的 IP，FIP 用 `SSH_IP=` | 不會（金鑰放暫存目錄，結束即刪） |
-| `k8s-status.sh` | 下游 VM 內（sudo） | VM 已開機，想知道 RKE2 卡在哪 | 只有 `--retry`、`--retry-hard` 會 |
+| `k8s-node-ssh.sh -f KUBECONFIG [-tls 0] [MACHINE] [-- CMD]` | 工作站（Mac / Linux），只需 kubectl | 沒有 controller 權限，只有 cluster kubeconfig，要 SSH 進下游 VM；FIP 用 `SSH_IP=` | 不會（金鑰放暫存目錄，結束即刪） |
+| `k8s-status.sh` | 下游 VM 內（sudo） | VM 已開機，想知道 RKE2 卡在哪、能否連外、缺哪些 image | 只有 `--retry`、`--retry-hard`、`--revert` 會 |
+| `rancher-upgrade.sh` | CubeCOS controller | 升級／回滾 Rancher、離線包下載與上傳、升級前 `preflight` | 會（升級、上傳；先檢查） |
+| `k3s-upgrade.sh` | 有網路的主機（`download`）/ controller root（`upgrade`） | local k3s 要升級，一次一個 minor | 會（`upgrade`；先做 etcd snapshot） |
+| `cancel-k3s-upgrade.sh` | 工作站（ssh 到 k3s server） | 取消 Rancher UI 觸發、尚未開始的 local k3s 升級計畫 | `--apply` 才會 |
+| `fix-appfw-registry-ingress.sh` | CubeCOS control node（root） | App Framework 建立卡在 registry ingress 不可達 | `--repair` 才會 |
+| `cmp-set-admin.sh` | 有 kubeconfig 的主機 | CMP portal 的 Keycloak admin 帳密改存 Secret | 非 `--check` 會 |
 
 不寫死 IP：`rancher-operation.sh` 從 `/etc/settings.txt` 讀（`cubesys.control.addrs`、`cubesys.control.vip`），`rke2-generator.sh` 用 `cubectl node list -r control`。每台 controller 有自己的 registry（`:5080`，HTTP，互不同步），所以上傳一律推到每一台。
 
@@ -44,7 +77,7 @@
 | `rancher-operation-<option>[-<cluster或清單>]-<時間>.log` | `rancher-operation.sh` 各選項 | `--node-cmd` 會連同節點上的輸出一起記錄 |
 | `rancher-node-connect.log` | `rancher-operation.sh --connect` | 互動 ssh 不錄內容，每次連線只記一行（時間、使用者、cluster、machine、IP） |
 
-不寫 log：`k8s-status.sh`（在 VM 上跑，只印到畫面；經 `--node-cmd` 執行時會進 controller 的 log，經 `--connect -- ...` 不會）、`rancher-node-ssh-with-kubeconfig.sh`（在工作站上跑）。使用者鍵入的答案不會寫進 log，選單與最後的 Summary 會。
+不寫 log：`k8s-status.sh`（在 VM 上跑，只印到畫面；經 `--node-cmd` 執行時會進 controller 的 log，經 `--connect -- ...` 不會）、`k8s-node-ssh.sh`（在工作站上跑）。使用者鍵入的答案不會寫進 log，選單與最後的 Summary 會。
 
 複製腳本到站點後先比對 `md5sum`，並在**腳本所在目錄**執行；舊版腳本少了新函式會出現 `command not found`。
 
@@ -127,6 +160,8 @@ controller: bash rancher-operation.sh --watch <cluster> --once   # Rancher 端�
 
 ### create-k8s.sh
 
+完整手冊：[create-k8s.md](create-k8s.md)。
+
 - **哪裡**：CubeCOS controller；`rke2-generator.sh` 必須在同一個目錄
 - **怎麼用**：
 
@@ -165,7 +200,9 @@ controller: bash rancher-operation.sh --watch <cluster> --once   # Rancher 端�
 
 ### rancher-operation.sh
 
-一支腳本八個功能：`--watch`、`--cleanup`、`--connect`、`--node-cmd`、`--repo`、`--download`、`--upload`、`--verify`。`bash rancher-operation.sh` 不帶參數會顯示說明。
+完整手冊：[rancher-operation.md](rancher-operation.md)。
+
+一支腳本十個功能：`--watch`、`--debug`、`--fix`、`--cleanup`、`--connect`、`--node-cmd`、`--repo`、`--download`、`--upload`、`--verify`。`--debug [CLUSTER]` 唯讀，一次印出卡住的原因；`--fix [CLUSTER] [--yes]` 處理離線站點 machine-provision image 缺少，每步先問。`bash rancher-operation.sh` 不帶參數會顯示說明。
 共用環境變數：`NS=fleet-default KUBECTL="k3s kubectl"`。需 bash 4（CubeCOS 內建即可）；`--watch`、`--repo` 另需 jq；`--download`、`--upload` 另需 skopeo。
 
 #### --watch：跟 cluster 建立進度
@@ -268,6 +305,8 @@ controller: bash rancher-operation.sh --watch <cluster> --once   # Rancher 端�
 
 ### k8s-status.sh（原 rke2-node-check.sh）
 
+完整手冊：[k8s-status.md](k8s-status.md)。
+
 - **哪裡**：下游 VM 內，`sudo` 執行（需 bash 4；`--missing` 用 jq 讀 pod）
 - **怎麼用**：
 
@@ -279,24 +318,25 @@ controller: bash rancher-operation.sh --watch <cluster> --once   # Rancher 端�
   | `--used [FILE]` | 輸出本機 containerd 的 image 加上全 cluster pod 使用的 image（預設 `used-images.txt`，需在 server 節點） |
   | `--net` | 只檢查連外：預設路由、DNS、rke2 proxy，以及 docker.io / registry.k8s.io / quay.io / registry.rancher.com / nvcr.io 各自的 DNS 與 HTTPS（IP、HTTP 狀態、回應時間）。一般檢查也會跑一次（`--watch` 只跑第一輪）；都連不到只算 WARN（離線站點靠 mirror） |
   | `--retry` | 刪除 ErrImagePull / ImagePullBackOff 的 pod 讓它立即重拉 |
+  | `--revert [SNAPSHOT] [--yes]` | 從本機 etcd snapshot 還原（預設最新，只限 server 節點）：停 rancher-system-agent 與 rke2 → `rke2 server --cluster-reset --cluster-reset-restore-path` → 啟動。**snapshot 之後的資料全部遺失**。詳見 [k8s-status.md](k8s-status.md) |
   | `--retry-hard [--yes]` | `systemctl stop` rke2-server/agent → `rke2-killall.sh` → 確認 etcd / kube-apiserver / containerd-shim 全結束 → `start --no-block`。**本節點所有 pod 會中斷**（單一 master = 整個 API 停）。先問 `yes`；非互動（`--connect ... --`）要加 `--yes`。有殘留就不啟動 |
 
 - **檢查順序**：hostname / DNS / 磁碟 / NTP → cloud-init → rancher-system-agent（能否連 Rancher）→ registries.yaml 的 mirror 可否連 → rke2-server/agent 狀態與錯誤 → image 拉取失敗 → node Ready、異常 pod → cattle-cluster-agent
 - **已過濾的雜訊**：probe 找不到 CA cert（rke2-server 還沒起來時一定會有）、`watch ended`、`secret received was too old`
 - **輸出的 image 名稱**一律完整（`rancher/x` → `docker.io/rancher/x`），可直接給 `rancher-operation.sh --download`。
 
-### rancher-node-ssh-with-kubeconfig.sh
+### k8s-node-ssh.sh
 
 - **哪裡**：工作站（Mac／Linux）。只需 `kubectl`、`base64`、`tar`、`ssh`，macOS 內建 bash 3.2 也可以
 - **什麼時候用**：沒有 CubeCOS controller 權限，只有從 Rancher 下載的下游 cluster kubeconfig，要 SSH 進該 cluster 的 VM（node driver 建立的機器）
 - **怎麼用**：
 
   ```bash
-  bash rancher-node-ssh-with-kubeconfig.sh -f <kubeconfig>                      # 列出 machine → 選 → ssh
-  bash rancher-node-ssh-with-kubeconfig.sh -f <kubeconfig> <machine>
-  bash rancher-node-ssh-with-kubeconfig.sh -f <kubeconfig> <machine> -- sudo bash k8s-status.sh
-  bash rancher-node-ssh-with-kubeconfig.sh -f <kubeconfig> -tls 0 <machine>     # Rancher 憑證無法驗證時（預設 -tls 1 驗證）
-  SSH_IP=<floating-ip> bash rancher-node-ssh-with-kubeconfig.sh -f <kubeconfig> <machine>   # 改連 FIP
+  bash k8s-node-ssh.sh -f <kubeconfig>                      # 列出 machine → 選 → ssh
+  bash k8s-node-ssh.sh -f <kubeconfig> <machine>
+  bash k8s-node-ssh.sh -f <kubeconfig> <machine> -- sudo bash k8s-status.sh
+  bash k8s-node-ssh.sh -f <kubeconfig> -tls 0 <machine>     # Rancher 憑證無法驗證時（預設 -tls 1 驗證）
+  SSH_IP=<floating-ip> bash k8s-node-ssh.sh -f <kubeconfig> <machine>   # 改連 FIP
   ```
 
 - **流程**：從 kubeconfig 的 server（`https://<rancher>/k8s/clusters/<id>`）取 Rancher 位址與 cluster ID → 用同一個 token 讀 Rancher **local** cluster 的 `fleet-default` → 取 secret `<machine>-machine-state` 裡的 SSH 金鑰（等同 UI 的 Download SSH Key）→ 取 IP 與 `sshUser`／`sshPort` → ssh
@@ -891,15 +931,19 @@ bash rancher-operation.sh --node-cmd <cluster> all --bash fix.sh <arg1> "<arg wi
 for t in tests/test-*.py; do python3 "$t"; done
 ```
 
-## 8. Rancher 升級與其他腳本（待驗證後補充）
+## 8. 升級與維護腳本
 
-以下腳本屬 Rancher 升級流程或獨立工具，驗證完成後再補進本文件。升級說明暫見 [`rancher-maintenance.md`](rancher-maintenance.md)。
+這幾支不屬於「建立下游 cluster」流程，各自獨立。除表中連結的手冊外，不重複說明。
 
-| 腳本 | 說明 |
-|---|---|
-| `rancher-upgrade.sh` | Rancher 升級／回滾／下載離線包（待驗證） |
-| `rancher-maintenance.sh`、`rancher-offline-upgrade.sh`、`rancher-download.sh` | 舊入口，轉呼叫 `rancher-upgrade.sh` |
-| `codex-rancher-upgrade.sh` | 另一份獨立的 2.11 → 2.12 升級工具 |
-| `rancher-openstack-offline.sh` | 獨立打包工具：Rancher + RKE2 + OpenStack CCM / Cinder / Manila / NFS |
-| `cmp-set-admin.sh` | CMP portal 的 Keycloak admin 設定（`bash cmp-set-admin.sh KUBECONFIG [--check]`） |
-| `fix-appfw-registry-ingress.sh` | App Framework registry ingress 修正，在 CubeCOS control node 以 root 執行（說明待補充） |
+| 腳本 | 什麼時候用 | 重點 |
+|---|---|---|
+| `rancher-upgrade.sh`（[手冊](rancher-upgrade.md)） | 升級 Rancher（含離線）、升級前檢查、回滾 | `preflight` 唯讀，列 OK／WARN／FAIL 與處理方式，`upgrade` 會先自動跑。離線包預設 slim：只留 cilium、k8s 1.30.12–14 / 1.31.12–14 / 1.32.11–13；升級後各 controller 舊 CLI 改名 `rancher-<舊版本>` |
+| `k3s-upgrade.sh`（[手冊](k3s-upgrade.md)） | 舊 CubeCOS 的 local k3s（例如 v1.26.6）要升級，沒有新韌體可換 | `download` 在連網主機抓各 minor 最新 patch；`upgrade DIR --to 1.29` 在 controller 以 root 一次一台、一級一級升，先做 etcd snapshot、保留舊 binary；結束後把 Rancher 記的期望版本同步成實際版本，消除 UI 警告。多節點路徑尚未在實機驗證 |
+| `cancel-k3s-upgrade.sh`（[手冊 9.2](k3s-upgrade.md)） | 有人在 Rancher UI 對 local cluster 按了 Save，`cattle-system` 出現 `k3s-master-plan`／`k3s-worker-plan` 且 job 卡 Pending；或要用 `k3s-upgrade.sh` 前發現這些 plan 存在 | 預設 dry-run，`--apply` 才改；節點版本不一致或有 job 在執行時拒絕。**不會**回復已經升上去的版本 |
+| `fix-appfw-registry-ingress.sh` | App Framework 建立卡在 `harbor: waiting for registry ingress ... to become reachable` | 檢查 ingress LB、Designate 記錄、FIP 與 VIP 回程路由是否非對稱；預設 `--check` 唯讀，`--repair` 才搬 FIP 並更新 DNS。與 `rancher-operation.sh --repo`（下游 containerd mirror）無關 |
+| `cmp-set-admin.sh` | CMP portal 還在用明文或預設的 Keycloak admin，要換成專用帳號並存進 Secret | `bash cmp-set-admin.sh KUBECONFIG [--check]`。已有 Secret `cmp-portal-keycloak-admin` 時**只報告、不改**；`--check` 只列出會切換的 container；否則建立專用 Keycloak admin、存 Secret、更新 deployment。Helm upgrade 可能覆蓋這些設定。可用 `CMP_NAMESPACE`、`KEYCLOAK_NAMESPACE`、`KEYCLOAK_SERVICE`、`KEYCLOAK_PATH` 覆寫 |
+
+```bash
+bash cancel-k3s-upgrade.sh root@10.32.1.210            # dry-run
+bash cancel-k3s-upgrade.sh root@10.32.1.210 --apply
+```

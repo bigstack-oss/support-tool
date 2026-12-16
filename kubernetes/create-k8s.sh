@@ -69,6 +69,16 @@ ask_name() {   # ask_name PROMPT DEFAULT
   echo "$n"
 }
 
+# ask_pool_name PROMPT [DEFAULT]: valid name not used by another pool
+ask_pool_name() {
+  local pn
+  while :; do
+    pn=$(ask_name "$1" "${2:-}")
+    printf '%s\n' ${pool_name[@]+"${pool_name[@]}"} | grep -qx -- "$pn" && { echo "Pool '$pn' already exists." >&2; continue; }
+    echo "$pn"; return
+  done
+}
+
 pool_name=() pool_flavor=() pool_count=() pool_etcd=() pool_cp=() pool_worker=()
 add_pool() {   # add_pool NAME ETCD CP WORKER COUNT_MODE DEFAULT_COUNT
   local i
@@ -281,18 +291,12 @@ main() {
   echo; echo "Pool layout:"
   i=$(pick "Layout number" "All-in-one (etcd + control plane + worker in one pool)" "Control plane + workers")
   if (( i == 0 )); then
-    add_pool pool1 true true true odd 1
+    add_pool "$(ask_pool_name "Pool name" pool1)" true true true odd 1
   else
-    add_pool master true true false odd 3
-    add_pool worker false false true any 2
+    add_pool "$(ask_pool_name "Control plane pool name" master)" true true false odd 3
+    add_pool "$(ask_pool_name "Worker pool name" worker)" false false true any 2
     while [[ $(ask "Add another worker pool (e.g. GPU flavor)? y/N" n) == [yY] ]]; do
-      local pn
-      while :; do
-        pn=$(ask_name "Pool name")
-        printf '%s\n' "${pool_name[@]}" | grep -qx -- "$pn" && { echo "Pool '$pn' already exists." >&2; continue; }
-        break
-      done
-      add_pool "$pn" false false true any 1
+      add_pool "$(ask_pool_name "Pool name")" false false true any 1
     done
   fi
 

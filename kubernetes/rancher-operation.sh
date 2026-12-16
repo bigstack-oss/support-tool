@@ -4,14 +4,33 @@ set -uo pipefail
 
 usage() {
     cat <<'EOF'
-Usage: bash rancher-operation.sh <--watch|--cleanup|--connect|--node-cmd|--repo|--download|--upload|--verify> [args]
+Usage: bash rancher-operation.sh <--watch|--debug|--fix|--cleanup|--connect|--node-cmd|--repo|--download|--upload|--verify> [args]
 
   --watch [CLUSTER] [--once]
              Run on a controller. Follow provisioning like the UI log:
              condition changes, machine phases, plan failures (failed-output),
-             failed machine-provision jobs. No CLUSTER: list all clusters and
+             failed machine-provision jobs. No CLUSTER: list all clusters (with
+             their OpenStack project, from a machine's Driver.TenantId) and
              ask for a number. --once: one pass instead of following.
              Exit: 0 Ready, 1 timeout / not ready, 2 cluster not found.
+  --debug [CLUSTER]
+             Run on a controller. One-shot snapshot of why a cluster is stuck:
+             OpenStack project, Ready message, machines (phase, infrastructure
+             condition), and every pod of the cluster in fleet-default (machine-
+             provision jobs) with its node, image, state and pull/start error,
+             plus the registry check to run on that node.
+             Exit: 0 shown, 2 cluster not found.
+  --fix [CLUSTER] [--yes]
+             Run on a controller. Fixes machine-provision pods stuck in ImagePullBackOff
+             on an offline site. Checks, on every controller's registry (:5080), the
+             images a cluster needs (machine-provision image, system-agent,
+             system-agent-installer-rke2). If the machine-provision image is missing,
+             offers to point the Rancher setting machine-provision-image at the newest
+             rancher/machine tag every controller has (old value printed, to revert),
+             then offers to delete the cluster's stuck machines so they re-provision.
+             Always ends with the list of missing images and how to load them.
+             Asks before each change; --yes skips the questions.
+             Exit: 0 nothing missing / fixed, 1 images still missing, 2 cluster not found.
   --cleanup [CLUSTER] [--yes]
              Run on a controller, after fixing a machine pool in the Rancher UI.
              Lists MachineSets still on an old template (they keep re-creating
@@ -125,6 +144,31 @@ declare -A SEEN=()
 first() { [[ -z ${SEEN[$1]:-} ]] && SEEN[$1]=1; }   # true only the first time a key is seen
 LAST=
 
+# "<project name> (<id>)" of a cluster's OpenStack project. Source: the machine pool's node config
+# (OpenstackConfig tenantId/tenantName, exists before any VM); fallback: a machine's config.json. "-" if none.
+cluster_project() {
+  local ref kind name cfg id= n= m
+  ref=$(k -n "$NS" get clusters.provisioning.cattle.io "$1" -o json 2>/dev/null \
+    | jq -r '[.spec.rkeConfig.machinePools[]?.machineConfigRef | select(. != null) | "\(.kind) \(.name)"][0] // empty')
+  if [[ -n $ref ]]; then
+    read -r kind name <<< "$ref"
+    cfg=$(k -n "$NS" get "$kind" "$name" -o json 2>/dev/null)
+    id=$(jq -r '.tenantId // .tenantID // empty' <<< "$cfg"); n=$(jq -r '.tenantName // empty' <<< "$cfg")
+  fi
+  if [[ -z $id ]]; then
+    for m in $(k -n "$NS" get machines.cluster.x-k8s.io -l "cluster.x-k8s.io/cluster-name=$1" -o name 2>/dev/null); do
+      id=$(machine_file "${m#*/}" config.json | jq -r '.Driver.TenantId // empty' 2>/dev/null)
+      [[ -n $id ]] && break
+    done
+  fi
+  [[ -n $id || -n $n ]] || { echo -; return; }
+  if [[ -z $n && -n $id ]]; then
+    if [[ -z ${OS_AUTH_URL:-} && -r ${OPENRC:-/etc/admin-openrc.sh} ]]; then source "${OPENRC:-/etc/admin-openrc.sh}"; fi
+    n=$(openstack project show "$id" -f value -c name 2>/dev/null)
+  fi
+  echo "${n:-?}${id:+ ($id)}"
+}
+
 # One poll. Returns 0 when Ready, 1 to keep waiting, 2 when the cluster is missing.
 step() {
   local c=$1 cj ready msg lvl mj m phase fail sj cs pods p old new rdy joined rel st
@@ -183,6 +227,7 @@ watch_main() {
   [[ $c == -* ]] && { once=$c; c=; }   # --watch --once: pick the cluster first
   need jq
   if [[ -z $c ]]; then pick_cluster all; c=$PICKED; fi
+  say INFO "cluster $c: OpenStack project $(cluster_project "$c")"
   if [[ $once == --once ]]; then step "$c"; return; fi
   deadline=$(( SECONDS + ${TIMEOUT:-3600} ))
   while (( SECONDS < deadline )); do
@@ -191,6 +236,111 @@ watch_main() {
     sleep "${INTERVAL:-5}"
   done
   say ERROR "timeout after ${TIMEOUT:-3600}s; last status: ${LAST:-none}"; return 1
+}
+
+# ============================================================ --debug
+debug_main() {
+  local c=${1:-} cj out
+  need jq
+  if [[ -z $c ]]; then pick_cluster all; c=$PICKED; fi
+  cj=$(k -n "$NS" get clusters.provisioning.cattle.io "$c" -o json 2>/dev/null) || { say ERROR "cluster $NS/$c not found"; return 2; }
+  echo "== cluster $c"
+  echo "project: $(cluster_project "$c")"
+  jq -r '.status.conditions[]? | select(.type=="Ready" or .type=="Provisioned" or .type=="Updated")
+         | "\(.type)=\(.status) \(.message // "")"' <<< "$cj"
+  echo "== machines"
+  k -n "$NS" get machines.cluster.x-k8s.io -l "cluster.x-k8s.io/cluster-name=$c" -o json 2>/dev/null | jq -r '.items[]
+    | "\(.metadata.name)  \(.status.phase // "Pending")  \(.status.failureMessage // "")\n    infra: \([.status.conditions[]? | select(.type=="InfrastructureReady") | "\(.status) \(.message // "")"][0] // "-")"'
+  echo "== pods (node, image, state)"
+  out=$(k -n "$NS" get pods -o json 2>/dev/null | jq -r --arg c "$c-" '.items[] | select(.metadata.name | startswith($c))
+    | .metadata.name as $n | (.spec.nodeName // "-") as $node
+    | (.status.containerStatuses // [])[]? | "\($n)\n    node: \($node)\n    image: \(.image)\n    state: \(.state | to_entries[0] | if .value.reason == "Completed" then "\(.key) Completed" else "\(.key) \(.value.reason // "") \((.value.message // "") | gsub("\n"; " ") | .[0:300])" end)"')
+  echo "${out:-(no pods)}"
+  echo "== pull errors / events"
+  k -n "$NS" get events --sort-by=.lastTimestamp 2>/dev/null | grep -- "$c" | grep -i -E 'pull|fail|back-off|error' | tail -8
+  echo "== registry check: on the node above, run"
+  k -n "$NS" get pods -o json 2>/dev/null | jq -r --arg c "$c-" '.items[] | select((.metadata.name | startswith($c)) and (.status.phase != "Running" and .status.phase != "Succeeded"))
+    | .spec.containers[].image | sub(":"; "\t")' | sort -u \
+    | while IFS=$'\t' read -r repo tag; do echo "  curl -s http://localhost:${REGISTRY_PORT:-5080}/v2/$repo/tags/list   # want tag $tag"; done
+}
+
+# ============================================================ --fix
+# Tags of repo $2 in the registry on controller $1 (empty if unreachable).
+reg_tags() { curl -s --max-time 5 "http://$1:${REGISTRY_PORT:-5080}/v2/$2/tags/list" 2>/dev/null | jq -r '.tags[]?' 2>/dev/null; }
+
+# Newest tag of repo $1 present on every controller ($2...), empty if none. sort -V: "rancher127.2" > "rancher127".
+common_tag() {
+  local repo=$1 ip t; shift
+  for ip; do reg_tags "$ip" "$repo" | sort -u; done | sort | uniq -c | awk -v n=$# '$1 == n {print $2}' | sort -V | tail -1
+}
+
+fix_main() {
+  local c= yes= a cj ips=() first_miss=() ip cur repo tag new miss=() img kv sav ok=1
+  for a; do if [[ $a == --yes ]]; then yes=--yes; else c=$a; fi; done
+  need jq curl
+  if [[ -z $c ]]; then pick_cluster all; c=$PICKED; fi
+  cj=$(k -n "$NS" get clusters.provisioning.cattle.io "$c" -o json 2>/dev/null) || { say ERROR "cluster $NS/$c not found"; return 2; }
+  while IFS= read -r ip; do ips+=("$ip"); done < <(controllers); (( ${#ips[@]} )) || die "no controller addresses found"
+  cur=$(k get settings.management.cattle.io machine-provision-image -o jsonpath='{.value}' 2>/dev/null)
+  kv=$(jq -r '.spec.kubernetesVersion // empty' <<< "$cj"); kv=${kv/+/-}
+  sav=$(k get settings.management.cattle.io system-agent-version -o jsonpath='{.value}' 2>/dev/null)
+  echo "== registries checked: ${ips[*]}"
+
+  # 1. what the cluster needs, and where it is missing
+  need_images() {   # repo:tag per line
+    echo "${1:-$cur}"
+    [[ -n $kv ]] && echo "rancher/system-agent-installer-rke2:$kv"
+    [[ -n $sav ]] && echo "rancher/system-agent:${sav}-suc"   # shortcut: -suc suffix as seen on 3.2.0, verify on other versions
+  }
+  scan() {
+    miss=()
+    while IFS= read -r img; do
+      [[ -n $img ]] || continue
+      repo=${img%%:*}; tag=${img#*:}
+      for ip in "${ips[@]}"; do
+        reg_tags "$ip" "$repo" | grep -qx -- "$tag" && echo "  ok       $ip  $img" || { echo "  MISSING  $ip  $img"; miss+=("$img"); }
+      done
+    done < <(need_images "$1")
+  }
+  echo "== images needed"; scan "$cur"; first_miss=("${miss[@]}")
+
+  # 2. machine-provision image missing somewhere: offer the newest rancher/machine tag every controller has
+  if printf '%s\n' "${miss[@]}" | grep -qx -- "$cur"; then
+    new=$(common_tag rancher/machine "${ips[@]}")
+    if [[ -z $new ]]; then echo "No rancher/machine tag exists on all controllers; nothing to switch to."
+    elif [[ rancher/machine:$new == "$cur" ]]; then :
+    else
+      echo "== machine-provision-image is $cur; every controller has rancher/machine:$new"
+      if confirm "set machine-provision-image to rancher/machine:$new (revert: patch it back to $cur)" "$yes"; then
+        k patch settings.management.cattle.io machine-provision-image --type=merge -p "{\"value\":\"rancher/machine:$new\"}" || die "patch failed"
+        say INFO "machine-provision-image: $cur -> rancher/machine:$new"
+      fi
+    fi
+  fi
+
+  # Pods keep the image they were created with, and the provision job never retries a new one: a
+  # cluster with pods in ImagePull errors needs its Machines recreated, whether or not we patched.
+  if k -n "$NS" get pods -o json 2>/dev/null | jq -e --arg c "$c-" '[.items[] | select(.metadata.name | startswith($c))
+       | .status.containerStatuses[]?.state.waiting.reason // empty | select(. == "ImagePullBackOff" or . == "ErrImagePull")] | length > 0' >/dev/null; then
+    echo "== $c has machine-provision pods stuck in ImagePullBackOff/ErrImagePull"
+    if confirm "delete the machines of $c so they re-provision (image now: $(k get settings.management.cattle.io machine-provision-image -o jsonpath='{.value}' 2>/dev/null))" "$yes"; then
+      k -n "$NS" delete machine.cluster.x-k8s.io -l "cluster.x-k8s.io/cluster-name=$c"
+    else echo "Not deleted. Later: kubectl -n $NS delete machine.cluster.x-k8s.io -l cluster.x-k8s.io/cluster-name=$c"; fi
+  fi
+
+  # 3. report what is still not in the registries (goes to the log too)
+  scan "$(k get settings.management.cattle.io machine-provision-image -o jsonpath='{.value}' 2>/dev/null)" >/dev/null
+  miss+=("${first_miss[@]}")   # the image Rancher originally wanted is still missing after a switch
+  if (( ${#miss[@]} )); then
+    echo
+    say WARN "images missing from the offline registry (some or all controllers); download them on a host with internet and load them into EVERY controller's registry:"
+    printf '%s\n' "${miss[@]}" | sort -u | while read -r img; do
+      echo "    docker.io/$img   ->  skopeo copy --dest-tls-verify=false docker://docker.io/$img docker://<controller>:${REGISTRY_PORT:-5080}/$img"
+    done
+    echo "  or: bash $0 --download LIST, then --upload (see --help). Then re-run: bash $0 --fix $c"
+    return 1
+  fi
+  say DONE "all images present on every controller"
 }
 
 # ============================================================ --cleanup
@@ -418,7 +568,7 @@ connect_main() {
   [[ $ip =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ || $ip =~ ^[0-9a-fA-F:]+:[0-9a-fA-F:]*$ ]] || die "refusing IP '$ip' for $m"
   dest=$ip; [[ $ip == *:* ]] && dest="[$ip]"         # IPv6 needs brackets in scp's host:path
 
-  echo "$m: $user@$ip:$port  key $key"
+  if [[ -n ${CONNECT_QUIET:-} ]]; then echo "$m: $user@$ip:$port  key $key" >&2; else echo "$m: $user@$ip:$port  key $key"; fi   # CONNECT_QUIET: stdout stays the remote command's own output
   # Ship the node check so it is ready on the VM (sudo bash k8s-status.sh); a failed copy does not block the login.
   st=${K8S_STATUS:-$(dirname "${BASH_SOURCE[0]}")/k8s-status.sh}
   if [[ -n ${NODE_CMD:-} ]]; then :                  # --node-cmd: one command per node, no copy
@@ -553,10 +703,11 @@ pick_cluster() {
   local rows=() l i n v m r
   while IFS= read -r l; do rows+=("$l"); done < <(list_clusters "${1:-}")
   (( ${#rows[@]} )) || die "no clusters in $NS"
-  printf '%3s  %-30s %-22s %-8s %s\n' '#' CLUSTER VERSION READY MIRRORS
+  local pj=; [[ ${1:-} == all ]] && pj=1   # --watch also shows the OpenStack project
+  printf '%3s  %-30s %-22s %-8s %s%s\n' '#' CLUSTER VERSION READY "${pj:+PROJECT  }" MIRRORS
   for i in "${!rows[@]}"; do
     IFS=$'\t' read -r n v m r <<< "${rows[$i]}"
-    printf '%3d  %-30s %-22s %-8s %s\n' $((i + 1)) "$n" "$v" "$r" "$m"
+    printf '%3d  %-30s %-22s %-8s %s%s\n' $((i + 1)) "$n" "$v" "$r" "${pj:+$(cluster_project "$n")  }" "$m"
   done
   read -rp "Cluster number: " i
   [[ $i =~ ^[0-9]+$ ]] && (( i >= 1 && i <= ${#rows[@]} )) || die "invalid choice: $i"
@@ -706,9 +857,11 @@ upload() {
 main() {
   local op=${1:-}; shift || true
   local what=${1:-}; what=${what##*/}; [[ -z $what || $what == -* ]] && what= || what=-$what   # cluster or list name
-  case $op in --watch|--cleanup|--node-cmd|--repo|--download|--upload|--verify) start_log "${op#--}$what" ;; esac
+  case $op in --watch|--debug|--fix|--cleanup|--node-cmd|--repo|--download|--upload|--verify) start_log "${op#--}$what" ;; esac
   case $op in
     --watch) watch_main "$@" ;;
+    --fix) fix_main "$@" ;;
+    --debug) debug_main "$@" ;;
     --cleanup) cleanup_main "$@" ;;
     --connect) connect_main "$@" ;;   # no start_log: an interactive ssh must not go through tee
     --node-cmd) node_cmd_main "$@" ;;

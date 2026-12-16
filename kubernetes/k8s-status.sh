@@ -9,6 +9,9 @@
 #        (the kubelet otherwise retries on its own, with back-off up to 5 min).
 #   sudo bash k8s-status.sh --retry-hard [--yes]   stop rke2-server/agent, rke2-killall.sh, check nothing is left, start.
 #        Every pod on this node goes down. For "failed to reconcile with local datastore" loops (stale etcd). Asks first.
+#   sudo bash k8s-status.sh --revert [SNAPSHOT] [--yes]   restore etcd from a local snapshot (default: newest in
+#        /var/lib/rancher/rke2/server/db/snapshots). Server node only. Stops rancher-system-agent + rke2, runs
+#        rke2 server --cluster-reset --cluster-reset-restore-path, starts them again. Data written after the snapshot is lost.
 #   sudo bash k8s-status.sh --net     only the connectivity check: route, DNS, rke2 proxy, and per registry
 #        (docker.io, registry.k8s.io, quay.io, registry.rancher.com, nvcr.io) DNS + HTTPS. NET_URLS overrides the list.
 #   sudo bash k8s-status.sh --used [FILE]      write every image this node holds and every image the cluster's pods use
@@ -259,6 +262,37 @@ retry_hard() {
   echo "$svc starting; follow: sudo bash $0 --watch"
 }
 
+# Restore etcd from a snapshot on THIS server node (corrupt bbolt: "Page expected to be ... but self identifies as 0").
+# Single control-plane: that is the whole cluster. Several: run on one node, then on each other server node
+# stop rke2-server, rm -rf /var/lib/rancher/rke2/server/db, start it (it rejoins).
+revert_etcd() {
+  local snap=${1:-} yes=${2:-} dir=$RKE/server/db/snapshots a agent=rancher-system-agent bin=
+  for a in "$RKE/bin/rke2" "$R/usr/local/bin/rke2"; do [[ -x $a ]] && { bin=$a; break; }; done
+  [[ -n $bin ]] || { echo "rke2 binary not found (tried $RKE/bin/rke2, $R/usr/local/bin/rke2); nothing changed" >&2; return 1; }
+  systemctl is-enabled --quiet rke2-server 2>/dev/null || { echo "rke2-server not enabled: --revert is for server nodes" >&2; return 1; }
+  [[ -x $R/usr/local/bin/rke2-killall.sh ]] || { echo "$R/usr/local/bin/rke2-killall.sh not found" >&2; return 1; }
+  if [[ -z $snap ]]; then
+    snap=$(ls -t "$dir"/* 2>/dev/null | head -1)
+    [[ -n $snap ]] || { echo "no snapshot in $dir (give a path, or copy one here)" >&2; return 1; }
+  fi
+  [[ -s $snap ]] || { echo "snapshot not found or empty: $snap" >&2; return 1; }
+  echo "Snapshots in $dir (newest first):"; ls -lht "$dir" 2>/dev/null | sed -n 2,8p | sed 's/^/  /'
+  echo "Restore from: $snap ($(date -r "$snap" '+%F %T'))"
+  echo "Everything written to the cluster after that time is lost. Stops rke2-server and every container on $(hostname)."
+  if [[ $yes != --yes ]]; then
+    read -r -p "Type yes to continue: " a || a=
+    [[ $a == yes ]] || { echo "aborted, nothing changed"; return 1; }
+  fi
+  systemctl stop "$agent" 2>/dev/null   # else Rancher re-applies its plan and restarts rke2 mid-restore
+  systemctl stop rke2-server || return 1
+  "$R/usr/local/bin/rke2-killall.sh" >/dev/null 2>&1 || { echo "rke2-killall.sh failed; services left stopped" >&2; return 1; }
+  if a=$(pgrep -a -x 'etcd|kube-apiserver|containerd-shim.*'); then printf 'still running, restore NOT done:\n%s\n' "$a"; return 1; fi
+  "$bin" server --cluster-reset --cluster-reset-restore-path="$snap" || {
+    echo "restore FAILED; rke2-server and $agent left stopped (any old etcd data is kept as $RKE/server/db/etcd-old-*)" >&2; return 1; }
+  systemctl start --no-block rke2-server && systemctl start --no-block "$agent" 2>/dev/null
+  echo "restored; rke2-server starting. Follow: sudo bash $0 --watch (pods and nodes catch up in a few minutes)"
+}
+
 # Internet reachability of the registries a cluster pulls from. None reachable is a WARN, not an ERROR:
 # an offline site gets everything from the registry mirror (checked in check_registries).
 NET_URLS=${NET_URLS:-"https://registry-1.docker.io/v2/ https://registry.k8s.io/v2/ https://quay.io/v2/ https://registry.rancher.com/v2/ https://nvcr.io/v2/"}
@@ -295,10 +329,15 @@ pass() {
 
 main() {
   [[ $(id -u) == 0 || -n $R ]] || { echo "Run with sudo." >&2; return 1; }
-  [[ ${1:-} == -h || ${1:-} == --help ]] && { sed -n 2,15p "$0"; return 0; }
+  [[ ${1:-} == -h || ${1:-} == --help ]] && { sed -n 2,18p "$0"; return 0; }
   [[ $KUBECTL_INSECURE_SKIP_TLS_VERIFY == no ]] || say WARN "kubectl TLS verification disabled; API server identity is not verified"
   if [[ ${1:-} == --retry ]]; then retry_pulls; return; fi
   if [[ ${1:-} == --retry-hard ]]; then retry_hard "${2:-}"; return; fi
+  if [[ ${1:-} == --revert ]]; then
+    local a snap= yes=; shift
+    for a in "$@"; do [[ $a == --yes ]] && yes=--yes || snap=$a; done
+    revert_etcd "$snap" "$yes"; return
+  fi
   if [[ ${1:-} == --net ]]; then check_internet; return 0; fi
   if [[ ${1:-} == --used ]]; then collect_used "${2:-used-images.txt}"; return; fi
   if [[ ${1:-} == --missing ]]; then

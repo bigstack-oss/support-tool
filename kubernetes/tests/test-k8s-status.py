@@ -131,6 +131,43 @@ retry_pulls; echo RC=$?'''
         with tempfile.TemporaryDirectory() as d:   # no --yes, no "yes" typed (or no tty): nothing touched
             o, calls = run(d, 'pgrep() { return 1; }', '', stdin='no\n')
             self.assertEqual(calls, []); self.assertIn('aborted', o); self.assertIn('RC=1', o)
+    def test_revert_etcd(self):
+        def run(d, args, pg='pgrep() { return 1; }', rke2_rc=0, stdin='', snaps=('old', 'new')):
+            p = pathlib.Path(d); k = p/'usr/local/bin/rke2-killall.sh'; k.parent.mkdir(parents=True, exist_ok=True)
+            k.write_text('#!/bin/sh\necho killall >> "$ROOT/calls"\n'); k.chmod(0o755)
+            r2 = p/'var/lib/rancher/rke2/bin/rke2'; r2.parent.mkdir(parents=True, exist_ok=True)
+            r2.write_text(f'#!/bin/sh\necho "rke2 $*" >> "$ROOT/calls"\nexit {rke2_rc}\n'); r2.chmod(0o755)
+            sd = p/'var/lib/rancher/rke2/server/db/snapshots'; sd.mkdir(parents=True, exist_ok=True)
+            for i, n in enumerate(snaps):
+                f = sd/n; f.write_text('x'); os.utime(f, (1000 + i, 1000 + i))
+            code = '''systemctl() { case "$*" in *"is-enabled --quiet rke2-server"*) return 0;; is-enabled*) return 1;; *) echo "systemctl $*" >> "$ROOT/calls";; esac; }
+''' + pg + f'\nrevert_etcd {args}; echo RC=$?'
+            r = subprocess.run(['bash', '-c', f'source "{SCRIPT}"\n' + code], input=stdin, text=True, capture_output=True, env={**os.environ, 'ROOT': d})
+            calls = p/'calls'
+            return r.stdout + r.stderr, calls.read_text().splitlines() if calls.exists() else []
+        with tempfile.TemporaryDirectory() as d:   # newest snapshot restored, then start
+            o, calls = run(d, '"" --yes')
+            self.assertEqual(calls[:3], ['systemctl stop rancher-system-agent', 'systemctl stop rke2-server', 'killall'])
+            self.assertTrue(calls[3].startswith('rke2 server --cluster-reset --cluster-reset-restore-path=') and calls[3].endswith('/snapshots/new'), calls)
+            self.assertEqual(calls[4:], ['systemctl start --no-block rke2-server', 'systemctl start --no-block rancher-system-agent'])
+            self.assertIn('RC=0', o)
+        with tempfile.TemporaryDirectory() as d:   # binary only in /usr/local/bin (appfw node)
+            p = pathlib.Path(d); b = p/'usr/local/bin/rke2'; b.parent.mkdir(parents=True)
+            b.write_text('#!/bin/sh\necho "local-rke2 $*" >> "$ROOT/calls"\n'); b.chmod(0o755)
+            o, calls = run(d, '"" --yes')
+            self.assertTrue(any(c.startswith('local-rke2 server --cluster-reset') or c.startswith('rke2 server') for c in calls), calls)
+        with tempfile.TemporaryDirectory() as d:   # restore fails: stay stopped
+            o, calls = run(d, '"" --yes', rke2_rc=1)
+            self.assertFalse(any('start' in c for c in calls)); self.assertIn('restore FAILED', o); self.assertIn('RC=1', o)
+        with tempfile.TemporaryDirectory() as d:   # etcd survives killall: no restore
+            o, calls = run(d, '"" --yes', pg='pgrep() { echo "6998 etcd"; }')
+            self.assertFalse(any(c.startswith('rke2') for c in calls)); self.assertIn('restore NOT done', o)
+        with tempfile.TemporaryDirectory() as d:   # no confirmation: nothing touched
+            o, calls = run(d, '""', stdin='no\n')
+            self.assertEqual(calls, []); self.assertIn('aborted', o)
+        with tempfile.TemporaryDirectory() as d:   # no snapshot
+            o, calls = run(d, '""', snaps=())
+            self.assertEqual(calls, []); self.assertIn('no snapshot in', o)
     def test_stale_etcd_stops_watch(self):
         fatal = 'time="t" level=fatal msg="Error: preparing server: failed to bootstrap cluster data: failed to reconcile with local datastore: context deadline exceeded"'
         def run(d, restarts, etcd):
