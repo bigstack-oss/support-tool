@@ -187,6 +187,18 @@ Rancher 升級會重啟每個下游節點上的 RKE2，所以萬一有節點恢�
 - `DOWNSTREAM_ETCD_SNAPSHOT=no` 跳過這一步。
 - 不是由 Rancher 佈建的匯入叢集沒有 `rkeConfig`，不在涵蓋範圍內，請直接在節點上備份。
 
+## 在背景執行（預設，不需要 tmux）
+
+CubeCOS 沒有 tmux／screen。`online`／`offline` 在終端機執行時：先在前景跑 preflight 並問 `Proceed`，確認後腳本自動改成背景執行（`setsid nohup`），輸出寫到 `$LOG_DIR/rancher-upgrade-<action>-v<版本>-<時間>.out`，目前視窗即時顯示。Ctrl-C 或 SSH 斷線只結束顯示，升級繼續；重新 ssh 後 `tail -f <.out 檔>`。完整 log 仍在 `/var/log/kubernetes/rancher-upgrade-*.log`。
+
+- `DETACH=no`：關閉，在目前視窗執行。
+- 已在 tmux／screen 內，或沒有終端機（stdin 不是 tty）：在原處執行。
+- 背景階段不再提問，`APPLY=yes` 與 `PREFLIGHT=skip` 由腳本帶入；升級前提的環境變數（`COMPATIBILITY_REVIEWED` 等）要先 `export`。
+
+## 計時
+
+每次執行結束（成功或失敗）都會在最後印一行總耗時與起訖時間，也寫進 log，例如 `offline v2.12.16 finished: total 14m02s (2026-12-16 11:29:00 CST -> 2026-12-16 11:43:02 CST)`，失敗是 `STOPPED (exit N)`。這是整次執行的牆上時間，含互動提問的等待；`download`、`upload`、`clean`、`verify`、`preflight` 也一樣。
+
 ## 升級前提
 
 ```bash

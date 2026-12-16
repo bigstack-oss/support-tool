@@ -64,7 +64,7 @@ scp -r ~/k3s-ladder root@<controller>:/root/
 2. 所有 control-plane 節點 Ready（`kubectl get nodes`）。
 3. 3cc：節點之間要能用金鑰 `ssh root@<其他 controller>`，不能問密碼。
 4. 已安排維護時段：每台重啟 k3s 時，Rancher、Keycloak 等服務會短暫中斷（1cc 每一級都有一段中斷；3cc 一次只停一台）。
-5. 在 `tmux` 或 `screen` 裡執行，SSH 斷線不會讓 k3s 停在一半。
+5. 不需要 tmux／screen（CubeCOS 沒有）。在終端機執行時，回答 `Proceed? [y/N]` 之後腳本會**自動改成背景執行**（`setsid nohup`），輸出寫到 `$LOG_DIR/k3s-upgrade-<時間>.out`，目前的視窗只是即時顯示。Ctrl-C 或 SSH 斷線只會結束顯示，升級繼續；重新 ssh 後用 `tail -f <那個 .out 檔>` 接回。`DETACH=no` 可關閉，改在目前視窗執行。沒有終端機（例如腳本呼叫）時在原處執行，要加 `--yes` 或 `APPLY=yes`。
 
 ## 5. 執行
 
@@ -132,6 +132,8 @@ bash k3s-upgrade.sh upgrade $D --to 1.29 --yes
 6. 寫入 `/var/lib/rancher/k3s/cube-k3s-version`。
 7. `systemctl start k3s`。
 8. 等該節點 Ready、版本正確、`/readyz` 回 ok（預設最多 900 秒）。
+
+**計時**：每個節點每一級完成後印 `<節點> <版本> took 0m57s`；全部結束（或中途失敗）時印總耗時與起訖時間，例如 `Upgrade finished: total 3m07s (2026-12-16 11:40:22 CST -> 2026-12-16 11:43:29 CST)`，失敗時是 `Upgrade STOPPED (exit 1): total …`。從確認 `Proceed?` 之後開始算，不含等你輸入的時間；也會寫進 log。
 
 **全部結束後**：把 Rancher local cluster 的「期望 k3s 版本」同步成實際版本（見第 8 節）。
 

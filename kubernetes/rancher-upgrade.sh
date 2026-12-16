@@ -3,7 +3,7 @@
 # No companion shell scripts required. Sourceable for tests.
 set -Eeuo pipefail
 umask 077
-RELEASE=2026.12.16.33900   # YYYY.MM.DD.<seconds since local midnight>; set when released
+RELEASE=2026.12.16.43693   # YYYY.MM.DD.<seconds since local midnight>; set when released
 
 die() { echo "ERROR: $*" >&2; exit 1; }
 LOG_DIR=${LOG_DIR:-/var/log/kubernetes}   # run logs, backups and recovery records
@@ -749,7 +749,7 @@ upgrade() {
   if [[ "$ACTION" == online ]]; then download; else ensure_package; fi
   [[ $(chart_version "$BUNDLE/rancher-$TARGET.tgz") == "$TARGET" ]] || die 'Chart version mismatch.'
   readiness
-  trap '' HUP   # fallback when tmux is unavailable or TMUX_RUN=no
+  trap '' HUP   # fallback when run in place (DETACH=no, tmux/screen, or no terminal)
   k -n cattle-system rollout status deployment/rancher --timeout=60s
   mkdir -p "${RECOVERY_ROOT:-$LOG_DIR}"; saved=$(mktemp -d "${RECOVERY_ROOT:-$LOG_DIR}/rancher-recovery-$CURRENT-XXXXXX")
   h get values rancher -o yaml > "$saved/values.yaml"
@@ -1028,18 +1028,28 @@ print("\n".join(vs))')
     echo "Enter a number from 1 to ${#choices[@]}."
   done
 }
-# Online/offline upgrades re-run themselves inside tmux, so a dropped SSH session cannot interrupt them.
-# TMUX_RUN=no skips; without tmux it only warns. The child gets the exported environment and the resolved action/version/bundle.
-reexec_in_tmux() {
-  [[ $ACTION =~ ^(online|offline)$ && ${TMUX_RUN:-yes} == yes && -z ${TMUX:-}${STY:-}${RU_IN_TMUX:-} && -t 0 ]] || return 0
-  command -v tmux >/dev/null || { echo 'WARNING: tmux not found; running in this session (a dropped SSH session interrupts it).' >&2; return 0; }
-  local envf session self
-  session=rancher-upgrade-$(date +%H%M%S); envf=$(mktemp)
-  self=$(cd "$(dirname "$0")" && pwd)/$(basename "$0")
-  export -p | grep -Ev ' (BASHOPTS|SHELLOPTS|PPID|UID|EUID|BASH_[A-Z_]*|TMUX[A-Z_]*)=' > "$envf" || true
-  echo "Running in tmux session $session (detach: Ctrl-b d; reattach: tmux attach -t $session)."
-  tmux new-session -s "$session" "source $envf; rm -f $envf; export RU_IN_TMUX=1 RU_INTERACTIVE=$INTERACTIVE; bash $(printf %q "$self") $ACTION v$TARGET $(printf %q "$BUNDLE") $([[ $MODE == full ]] && echo --full); rc=\$?; echo; echo \"rancher-upgrade exit code: \$rc\"; read -r -p 'Enter to close this tmux session: '"
-  exit 0
+# Default for online/offline on a terminal: preflight and the Proceed question run in the foreground, then the upgrade
+# re-runs itself detached (setsid nohup: CubeCOS has no tmux) and this session follows its output. Ctrl-C or a dropped SSH
+# session stops only the view; the upgrade goes on (follow again: tail -f <out file>). DETACH=no runs in this session.
+# Already inside tmux/screen, or no terminal (stdin not a tty): runs in place. The child gets the exported environment.
+detach_run() {
+  [[ $ACTION =~ ^(online|offline)$ && ${DETACH:-yes} == yes && -z ${RU_DETACHED:-}${TMUX:-}${STY:-} && -t 0 ]] || return 0
+  preflight_gate; confirm_apply
+  local dir=$LOG_DIR out self pid tailpid rc
+  { mkdir -p "$dir" && [[ -w $dir ]]; } 2>/dev/null || dir=/tmp
+  out=$dir/rancher-upgrade-$ACTION-v$TARGET-$(date +%Y%m%d-%H%M%S).out
+  self=${RU_SELF:-$(cd "$(dirname "$0")" && pwd)/$(basename "$0")}
+  ( umask 077; : > "$out" )
+  RU_DETACHED=1 RU_INTERACTIVE=no APPLY=yes PREFLIGHT=skip $(command -v setsid || true) nohup bash "$self" "$ACTION" "v$TARGET" "$BUNDLE" $([[ $MODE == full ]] && echo --full) > "$out" 2>&1 < /dev/null &
+  pid=$!
+  echo "Upgrade running detached (pid $pid). Output: $out"
+  echo "Ctrl-C or a dropped SSH session stops only this view. Follow again: tail -f $out"
+  tail -n +1 -f "$out" & tailpid=$!
+  trap 'kill $tailpid 2>/dev/null; echo; echo "Left the view. The upgrade (pid '"$pid"') keeps running: tail -f '"$out"'"; exit 130' INT TERM HUP
+  wait "$pid"; rc=$?
+  sleep 1; kill $tailpid 2>/dev/null
+  trap - INT TERM HUP
+  exit "$rc"
 }
 main() {
   # Preserve the original version-only online invocation.
@@ -1094,8 +1104,11 @@ main() {
   ASSET_BASE=${ASSET_BASE:-https://prime.ribs.rancher.io/rancher}
   SOURCE_REGISTRY=${SOURCE_REGISTRY:-registry.rancher.com}
   [[ -z ${RU_INTERACTIVE:-} ]] || INTERACTIVE=$RU_INTERACTIVE
-  reexec_in_tmux
+  detach_run
   start_log "$ACTION-v$TARGET"
+  RUN_START=$SECONDS; RUN_START_TS=$(date '+%F %T %Z')
+  # Total wall time of this run (prompts included), printed on success and on failure.
+  trap 'rc=$?; s=$((SECONDS - RUN_START)); printf "%s v%s %s: total %dm%02ds (%s -> %s)\n" "$ACTION" "$TARGET" "$( ((rc == 0)) && echo finished || echo "STOPPED (exit $rc)" )" $((s / 60)) $((s % 60)) "$RUN_START_TS" "$(date "+%F %T %Z")"' EXIT
   case "$ACTION" in online|offline) upgrade;; rollback) rollback;; download) download;; upload) upload;; clean) clean_registry;; verify) verify_package;; preflight) preflight;; esac
 }
 if [[ ${BASH_SOURCE[0]} == "$0" ]]; then main "$@"; fi

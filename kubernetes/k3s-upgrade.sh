@@ -5,9 +5,10 @@
 # No other script needed. Not tested on a real CubeCOS cluster.
 set -Eeuo pipefail
 umask 077
-RELEASE=2026.12.15.62138   # YYYY.MM.DD.<seconds since local midnight>; set when released
+RELEASE=2026.12.16.43693   # YYYY.MM.DD.<seconds since local midnight>; set when released
 
 die() { echo "ERROR: $*" >&2; exit 1; }
+dur() { printf '%dm%02ds' $(($1 / 60)) $(($1 % 60)); }   # seconds -> 3m07s
 need() { command -v "$1" >/dev/null || die "Required command: $1"; }
 LOG_DIR=${LOG_DIR:-/var/log/kubernetes}
 DATA=${K3S_DATA:-/var/lib/rancher/k3s}
@@ -31,7 +32,7 @@ images to <data>/agent/images, write <data>/cube-k3s-version, start k3s, wait fo
 At the end (also when there is nothing to upgrade) Rancher's desired k3s version of the local cluster is set to the running one, so
 the Rancher UI no longer warns "selected version is lower than the actual version" (RANCHER_SYNC=no skips; never fails the run).
 Before the first step: etcd snapshot on this node (SKIP_ETCD_SNAPSHOT=yes skips). Re-running skips nodes already upgraded.
-Needs: kubectl, jq, systemctl; ssh as root between controllers (key based) when there is more than one. Run it in tmux.
+Needs: kubectl, jq, systemctl; ssh as root between controllers (key based) when there is more than one. On a terminal it asks once, then runs detached (setsid nohup; CubeCOS has no tmux) and follows the output; DETACH=no runs in place.
 Interruptions: Rancher and other workloads see short outages while a server restarts. k3s cannot be downgraded across minors:
 restore the old binary and an etcd snapshot (k3s server --cluster-reset --cluster-reset-restore-path=<file>) if a step fails.
 HELP
@@ -118,7 +119,7 @@ EOS
 )
 
 step_node() {
-  local name=$1 ip=$2 v=$3
+  local name=$1 ip=$2 v=$3 t=$SECONDS
   if is_local "$name"; then bash -s -- "$v" "$DIR" "$DATA" <<< "$STEP"
   else
     ssh "${SSHO[@]}" "root@$ip" "mkdir -p '$DIR/$v'" && scp -q "${SSHO[@]}" "$DIR/$v"/* "root@$ip:$DIR/$v/" \
@@ -126,6 +127,7 @@ step_node() {
       || die "step on $name ($ip) failed; if k3s is stopped there: restore <k3s>.<old version> and start it, or restore the etcd snapshot."
   fi
   wait_node "$name" "$v"
+  echo "  $name $v took $(dur $((SECONDS - t)))"
 }
 wait_node() {
   local name=$1 v=$2 until cur
@@ -151,8 +153,30 @@ sync_rancher() {
   else echo "WARNING: could not set Rancher's desired k3s version ($have). Do not Save the local cluster's Edit Config dialog. Manual: kubectl patch clusters.management.cattle.io local --type merge -p '{\"spec\":{\"k3sConfig\":{\"kubernetesVersion\":\"$want\"}}}'" >&2; fi
 }
 
+# On a terminal (not tmux/screen): after the confirmation re-run this upgrade detached (setsid nohup) and follow its output.
+# Ctrl-C or a dropped SSH session stops only the view; k3s is never left mid-step by it. DETACH=no runs in place.
+detach_run() {
+  [[ ${DETACH:-yes} == yes && -z ${K3S_DETACHED:-}${TMUX:-}${STY:-} && -t 0 ]] || return 0
+  local dir=$LOG_DIR out self pid tailpid rc
+  { mkdir -p "$dir" && [[ -w $dir ]]; } 2>/dev/null || dir=/tmp
+  out=$dir/k3s-upgrade-$(date +%Y%m%d-%H%M%S).out
+  self=${K3S_SELF:-$(cd "$(dirname "$0")" && pwd)/$(basename "$0")}
+  ( umask 077; : > "$out" )
+  K3S_DETACHED=1 $(command -v setsid || true) nohup bash "$self" upgrade "$@" --yes > "$out" 2>&1 < /dev/null &
+  pid=$!
+  echo "Upgrade running detached (pid $pid). Output: $out"
+  echo "Ctrl-C or a dropped SSH session stops only this view. Follow again: tail -f $out"
+  tail -n +1 -f "$out" & tailpid=$!
+  trap 'kill $tailpid 2>/dev/null; echo; echo "Left the view. The upgrade (pid '"$pid"') keeps running: tail -f '"$out"'"; exit 130' INT TERM HUP
+  wait "$pid"; rc=$?
+  sleep 1; kill $tailpid 2>/dev/null
+  trap - INT TERM HUP
+  exit "$rc"
+}
+
 upgrade() {
   local to= dry=no yes=${APPLY:-no} a i v cur lo hi name ip minors_have
+  local -a orig=("$@")
   local -a steps=() NAMES=() IPS=()
   DIR=
   while (( $# )); do
@@ -204,7 +228,10 @@ upgrade() {
   echo "Plan: ${steps[*]}  x ${#NAMES[@]} node(s): ${NAMES[*]}, one node at a time."
   [[ $dry == no ]] || { echo 'Dry run: nothing changed.'; return 0; }
   if [[ $yes != yes ]]; then read -r -p 'Proceed? [y/N] ' a; [[ $a == [Yy]* ]] || die 'Cancelled.'; fi
+  detach_run "${orig[@]}"
   trap '' HUP
+  UP_START=$SECONDS; UP_START_TS=$(date '+%F %T %Z')   # after the confirmation: waiting for the prompt is not upgrade time
+  trap 'rc=$?; echo "Upgrade $( ((rc == 0)) && echo finished || echo "STOPPED (exit $rc)" ): total $(dur $((SECONDS - UP_START))) ($UP_START_TS -> $(date "+%F %T %Z"))"' EXIT
   if [[ ${SKIP_ETCD_SNAPSHOT:-no} == yes ]]; then echo 'WARNING: SKIP_ETCD_SNAPSHOT=yes; no etcd snapshot.' >&2
   else k3s etcd-snapshot save --name "pre-k3s-ladder-$(date +%Y%m%d-%H%M%S)" >/dev/null || die 'etcd snapshot failed (sqlite? SKIP_ETCD_SNAPSHOT=yes); nothing changed.'; echo 'etcd snapshot taken (k3s etcd-snapshot ls).'; fi
   for v in "${steps[@]}"; do
@@ -230,7 +257,7 @@ main() {
         exec > >(tee -a "$LOG_DIR/k3s-upgrade-$(date +%Y%m%d-%H%M%S).log") 2>&1
         echo "k3s-upgrade.sh release $RELEASE"
       fi
-      [[ -n ${TMUX:-}${STY:-} || ! -t 0 ]] || echo 'WARNING: not in tmux/screen: a dropped SSH session can leave k3s stopped mid-step.' >&2
+      [[ ${DETACH:-yes} == yes || -n ${TMUX:-}${STY:-} || ! -t 0 ]] || echo 'WARNING: DETACH=no outside tmux/screen: a dropped SSH session can leave k3s stopped mid-step.' >&2
       upgrade "$@";;
     *) die 'Unknown action; use --help.';;
   esac
