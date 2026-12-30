@@ -4,7 +4,7 @@
 # Keep it on CephFS (/mnt/cephfs/cos-upgrade/cos-upgrade.sh): every node sees it and it survives the firmware switch.
 # Output is plain ASCII because BMC consoles cannot show Chinese.
 set -uo pipefail
-RELEASE=2026.12.30.35052   # YYYY.MM.DD.<seconds since local midnight>; set when released
+RELEASE=2026.12.30.40382   # YYYY.MM.DD.<seconds since local midnight>; set when released
 
 CEPHFS=${CEPHFS:-/mnt/cephfs}
 HOLD=${HOLD:-$CEPHFS/pkg-hold}          # downloaded packages
@@ -16,6 +16,8 @@ JOB=${JOB:-$CEPHFS/rolling/job.json}
 OPENRC=${OPENRC:-/etc/admin-openrc.sh}
 MNT=${MNT:-/mnt/cos-upgrade}            # temporary mount point
 POLL=${POLL:-10}
+FIXDIR=${FIXDIR:-/var/fixpack}           # where hex_cli looks for fixpacks
+KFIX=kernel-7.3.10-1                    # kernel security fixpack, CVE-2026-145930
 VMLIST=$STATE/vm-stopped.txt
 YES=no
 FAILS=0
@@ -48,6 +50,9 @@ SOP   Action                    Changes?  What it does
 6.3   --import-images           YES       archive the old amphora / manila images, import the epoxy ones
 6.5   --lb-list                 no        list the load balancers
 6.5   --lb-failover ID|all      YES       rebuild the amphora with the new image, one LB at a time
+6.6   --kernel-install          YES       install the kernel security fixpack on the nodes that lack it (3.2.0 only)
+6.6   --kernel-reboot           YES       rolling restart of the nodes that do not run the new kernel yet
+6.6   --kernel-verify           no        every node runs the new kernel, then the checks of --health
 7.2   --restart-nova NODE       YES       restart nova-compute on one node
 7.2   --vm-reset-stop ID        YES       VM stuck in powering-off: reset the state and stop it again
 7.2   --enable-cinder           YES       re-enable a "Stopped (disabled)" cinder-volume
@@ -61,7 +66,9 @@ App.  --vm-start                YES       start the VMs that --vm-stop stopped, 
 Order for each hop:  --health  --stage VER  --set-virtqemud  --dryrun  --start VER  --watch
 After 3.1.10:        --mariadb-finalize  --fix-placement  --verify 3.1.10
 After 3.1.20:        --mariadb-finalize  --verify 3.1.20
-After 3.2.0:         --verify 3.2.0  --import-images  --vm-start  --lb-failover all  --check-keycloak  --check-csi
+After 3.2.0:         --verify 3.2.0  --import-images  --vm-start  --lb-failover all
+                     --kernel-install  --set-virtqemud  --kernel-reboot  --watch  --kernel-verify
+                     --check-keycloak  --check-csi
 
 Run as root on a control node. Actions marked YES ask first; --yes skips the question.
 Exit code 0 = every check passed, 1 = at least one BAD line or an error.
@@ -100,6 +107,8 @@ job_state() { if [[ -s $JOB ]]; then jq -r '.state // "unknown"' "$JOB" 2>/dev/n
 no_running_roll() { local s; s=$(job_state); [[ $s != running ]] || die 'An upgrade is running. Wait until it is done or paused.'; }
 node_version() { on "$1" 'grep sys.product.version /etc/settings.sys' 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1; }
 is_split() { [[ $1 =~ _[0-9]{1,2}\.pkg$ ]]; }
+# Newest commit on / that names version $2; the k3s upgrade and fixpacks add their own commits on top of it.
+git_record() { on "$1" 'git -C / log -20 --format=%s' 2>/dev/null | grep -m1 -F "$2"; }
 # Release name without suffix: CUBE_3.1.10_<date>_<commit>
 base_of() { basename "$1" | sed -E 's/\.(pkg|img)$//; s/_[0-9]{1,2}$//'; }
 parts_expected() {
@@ -423,8 +432,8 @@ do_verify() {
     check "$n version" "$(node_version "$n")" "$ver"
     k=$(on "$n" 'uname -r'); [[ -n $first ]] || first=$k
     check "$n kernel" "$k" "$first"
-    v=$(on "$n" 'git -C / log -1 --format=%s' 2>/dev/null)
-    if [[ $v == *"$ver"* ]]; then ok "$n git record: $v"; else bad "$n git record: '${v:-none}'. The last node needs a few minutes; if it stays, contact Bigstack before the next hop."; fi
+    v=$(git_record "$n" "$ver")
+    if [[ -n $v ]]; then ok "$n git record: $v"; else bad "$n: no git record of $ver. The last node needs a few minutes; if it stays, contact Bigstack before the next hop."; fi
   done
   title 'MariaDB and RabbitMQ'
   size=$(mysql -N -e "show status like 'wsrep_cluster_size'" | awk '{print $2}')
@@ -577,6 +586,53 @@ do_lb_failover() {
   done
 }
 
+# Nodes that do not have the kernel fixpack in their own history.
+kernel_missing() { hex_sdk fixpack_missing_nodes "$HOLD/$KFIX.fixpack" | xargs; }
+running_kernel() { on "$1" 'uname -r' 2>/dev/null; }
+do_kernel_install() {
+  local f=$HOLD/$KFIX.fixpack n v miss
+  load_nodes; no_running_roll
+  [[ -s $f && -s $f.md5 ]] || die "Put $KFIX.fixpack and $KFIX.fixpack.md5 in $HOLD first."
+  check "$KFIX.fixpack md5" "$(md5sum < "$f" | cut -d' ' -f1)" "$(cut -d' ' -f1 "$f.md5" | head -1)"
+  for n in $ALL; do
+    check "$n version" "$(node_version "$n")" 3.2.0
+    # The installer refuses a node with modified system files that are not recorded; deleted ones are fine.
+    v=$(on "$n" 'git -C / status --porcelain -uno') || { bad "$n: cannot read the git status of /"; continue; }
+    v=$(grep -vE '^( D|D )' <<< "$v" | grep . | xargs)
+    if [[ -z $v ]]; then ok "$n: no unrecorded system file changes"; else bad "$n: unrecorded changes, contact Bigstack: $v"; fi
+  done
+  ((FAILS == 0)) || die 'Nothing was installed.'
+  mkdir -p "$FIXDIR" && copy_file "$f" "$FIXDIR" || die "Cannot copy to $FIXDIR."
+  miss=$(kernel_missing) || die 'Cannot read the fixpack status.'
+  [[ -n $miss ]] || { ok "$KFIX is already installed on every node"; return 0; }
+  confirm "Install $KFIX on: $miss? It cannot be rolled back. Nothing reboots yet."
+  hex_cli -c fixpack install local "$KFIX.fixpack" "${miss// /,}" < /dev/null
+  miss=$(kernel_missing)
+  if [[ -z $miss ]]; then ok "$KFIX is installed on every node"; else bad "$KFIX is not installed on: $miss. Do not reboot; contact Bigstack."; fi
+  for n in $ALL; do [[ -n $(git_record "$n" "$KFIX") ]] || warn "$n: no git record of $KFIX. If the output above says 'not pushed', run on $n: hex_sdk git_push '$KFIX'"; done
+}
+do_kernel_reboot() {
+  local n miss todo=
+  load_nodes; rc_env; no_running_roll
+  miss=$(kernel_missing) || die 'Cannot read the fixpack status.'
+  check "nodes without $KFIX" "$miss" ''
+  for n in $ALL; do [[ $(running_kernel "$n") == "${KFIX#kernel-}".* ]] || todo="$todo $n"; done
+  [[ -n $todo ]] || { ok 'every node already runs the new kernel'; return 0; }
+  for n in $COMPUTE; do check "$n virtqemud" "$(virtqemud_state "$n")" "$VQ_WANT"; done
+  ceph_check; pcs_check; nova_check
+  ((FAILS == 0)) || die "$FAILS check(s) failed. No node was rebooted."
+  echo; echo "Rolling restart of:$todo. One node at a time, the VIP holder last."
+  echo 'Follow it from another node with --watch. The next prompt comes from CubeCOS.'
+  # shellcheck disable=SC2086
+  hex_cli -c cluster -c rolling_restart $todo
+}
+do_kernel_verify() {
+  local n k
+  load_nodes; title "Kernel $KFIX"
+  for n in $ALL; do k=$(running_kernel "$n"); if [[ $k == "${KFIX#kernel-}".* ]]; then ok "$n $k"; else bad "$n runs '$k' (expected ${KFIX#kernel-})"; fi; done
+  do_health
+}
+
 # ---------------------------------------------------------------- 7. troubleshooting
 do_restart_nova() {
   local n=${1:-}
@@ -691,7 +747,7 @@ main() {
   case "$action" in
     extract-qcow2 | extract-img | stage | start | ready | verify | lb-failover | restart-nova | vm-reset-stop) ;;
     nodes | precheck | check-md5 | check-pkg | health | set-virtqemud | dryrun | status | watch | continue | abort | mariadb-check | mariadb-finalize | \
-      fix-placement | fix-pool | import-images | lb-list | enable-cinder | collect | check-keycloak | check-csi | vm-stop | vm-start)
+      fix-placement | fix-pool | import-images | lb-list | kernel-install | kernel-reboot | kernel-verify | enable-cinder | collect | check-keycloak | check-csi | vm-stop | vm-start)
       [[ -z $arg ]] || die "--$action takes no argument." ;;
     *) die "Unknown action: --$action. See --help." ;;
   esac

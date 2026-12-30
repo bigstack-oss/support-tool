@@ -14,7 +14,7 @@ t() { # t NAME WANT_RC PATTERN ARGS...
 a() { N=$((N + 1)); if eval "$2"; then echo "ok   $1"; else BAD=$((BAD + 1)); echo "FAIL $1"; fi; }
 mock() { cat > "$T/bin/$1"; chmod +x "$T/bin/$1"; }
 set_() { echo "$2" > "$T/$1"; }
-for kv in ver:3.1.0 fp:yes vq:yes osd_up:4 rabbit:0 mdb:done git:yes buf:65535 health:OK; do set_ "${kv%%:*}" "${kv#*:}"; done
+for kv in ver:3.1.0 fp:yes vq:yes osd_up:4 rabbit:0 mdb:done git:yes buf:65535 health:OK kver:6.12.95-1; do set_ "${kv%%:*}" "${kv#*:}"; done
 
 mock cubectl <<'E'
 #!/bin/bash
@@ -33,7 +33,7 @@ case "$c" in
   *'sed -i'*virtqemud*) echo yes > "$T/vq" ;;
   *virtqemud.conf*) [[ $(g vq) == yes ]] && printf 'max_client_requests=20 max_workers=40\n' ;;
   *'find /lib/modules'*) echo 4519 ;;
-  *'uname -r'*) echo 6.12.95 ;;
+  *'uname -r'*) cat "$T/kver" ;;
   *chronyc*) printf 'Reference ID : 0A000001\nLeap status : Normal\n' ;;
   *max_concurrent*) echo 'max_concurrent_live_migrations = 3' ;;
   *'ls /var/update'*) ls "$CEPHFS"/update/CUBE_*.pkg 2>/dev/null | wc -l ;;
@@ -43,7 +43,8 @@ case "$c" in
   *list_feature_flags*) g rabbit ;;
   *placement-uwsgi*restart*) echo 65535 > "$T/buf" ;;
   *placement-uwsgi*) echo "buffer-size = $(g buf)" ;;
-  *'git -C /'*) [[ $(g git) == yes ]] && echo "CUBE_$(g ver)_x" ;;
+  *'git -C / status'*) cat "$T/dirty" ;;
+  *'git -C /'*) cat "$T/gitlog" 2>/dev/null; [[ $(g git) == yes ]] && echo "CUBE_$(g ver)_x" ;;
   *nova-compute.log*) echo 0 ;;
   *mountpoint*|true) ;;
   *'df -h'*) echo '/dev/sda 1 1 100G 1% /' ;;
@@ -66,11 +67,12 @@ E
 mock hex_cli <<'E'
 #!/bin/bash
 echo "$*" >> "$T/hex.log"
+[[ $* == *'fixpack install'* && ! -e $T/fpfail ]] && : > "$T/miss"
 [[ $* == *'-c check'* ]] && echo "Storage $([[ $(cat "$T/health") == OK ]] && echo ok || echo NG)"; exit 0
 E
 mock hex_sdk <<'E'
 #!/bin/bash
-echo "$*" >> "$T/hex.log"; [[ $1 == os_octavia* ]] && echo "new1 amphora-x64-haproxy amphora" >> "$T/images"; exit 0
+echo "$*" >> "$T/hex.log"; [[ $1 == fixpack_missing_nodes ]] && cat "$T/miss"; [[ $1 == os_octavia* ]] && echo "new1 amphora-x64-haproxy amphora" >> "$T/images"; exit 0
 E
 mock openstack <<'E'
 #!/bin/bash
@@ -160,4 +162,25 @@ a 'old image archived' 'grep -q "^old1 archive_amphora-x64-haproxy" "$T/images"'
 t 'lb failover' 0 'lb2 ACTIVE ONLINE' --lb-failover all --yes
 echo ERROR > "$T/lbstate"; : > "$T/os.log"; t 'lb failover stops at the first problem' 1 'lb1 is ACTIVE / ERROR' --lb-failover all --yes
 a 'second LB untouched' '! grep -q "failover --wait lb2" "$T/os.log"'
+# kernel security fixpack
+export FIXDIR=$T/fixpack; K=kernel-7.3.10-1; set_ ver 3.2.0; : > "$T/dirty"; echo c1 > "$T/miss"; echo p1 >> "$T/miss"; echo 'k3s v1.32.13+k3s1' > "$T/gitlog"; rm -f "$T/hex.log"
+t 'k3s commit on top of the release commit' 1 'OK +c1 git record: CUBE_3.2.0' --verify 3.2.0   # rc 1: the fake Ceph is still reef
+t 'kernel install without the file' 1 'Put kernel-7.3.10-1.fixpack' --kernel-install --yes
+echo fp > "$H/$K.fixpack"; echo 'bad  -' > "$H/$K.fixpack.md5"
+t 'kernel install, bad md5' 1 'Nothing was installed' --kernel-install --yes
+(cd "$H" && md5sum < $K.fixpack > $K.fixpack.md5)
+set_ ver 3.1.20; t 'kernel install refused on 3.1.20' 1 'Nothing was installed' --kernel-install --yes; set_ ver 3.2.0
+echo ' M usr/bin/x' > "$T/dirty"; t 'kernel install, unrecorded change' 1 'unrecorded changes' --kernel-install --yes
+echo ' D usr/bin/x' > "$T/dirty"
+t 'kernel reboot refused before the install' 1 'No node was rebooted' --kernel-reboot
+touch "$T/fpfail"; t 'kernel install fails' 1 'not installed on: c1 p1' --kernel-install --yes; rm "$T/fpfail"
+t 'kernel install' 0 'installed on every node' --kernel-install --yes
+a 'only the missing nodes' 'grep -qx -- "-c fixpack install local $K.fixpack c1,p1" "$T/hex.log"'
+set_ osd_up 3; t 'kernel reboot refused, OSD down' 1 'No node was rebooted' --kernel-reboot; set_ osd_up 4
+a 'no restart so far' '! grep -q rolling_restart "$T/hex.log"'
+t 'kernel reboot' 0 'RESULT --kernel-reboot: OK' --kernel-reboot
+a 'rolling restart of the nodes' 'grep -qx -- "-c cluster -c rolling_restart c1 c2 c3 p1" "$T/hex.log"'
+t 'kernel verify, old kernel' 1 'BAD +c1 runs' --kernel-verify
+set_ kver 7.3.10-1.el9.x86_64; t 'kernel verify' 0 'RESULT --kernel-verify: OK' --kernel-verify
+t 'kernel reboot, nothing left' 0 'already runs the new kernel' --kernel-reboot
 echo; echo "$((N - BAD))/$N passed"; ((BAD == 0))
